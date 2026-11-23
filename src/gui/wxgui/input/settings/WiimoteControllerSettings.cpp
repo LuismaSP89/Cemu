@@ -15,7 +15,7 @@
 #include "wxgui/input/InputAPIAddWindow.h"
 #include "input/InputManager.h"
 
-#ifdef SUPPORTS_WIIMOTE
+#if HAS_WIIMOTE
 
 WiimoteControllerSettings::WiimoteControllerSettings(wxWindow* parent, const wxPoint& position, std::shared_ptr<NativeWiimoteController> controller)
 	: wxDialog(parent, wxID_ANY, _("Controller settings"), position, wxDefaultSize,
