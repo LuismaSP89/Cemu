@@ -39,9 +39,14 @@ stack (hidapi), but the passthrough avoids the usual problems of that stack.
    If a paired remote rejects its saved key when you press A, Cemu keeps the key (third-party remotes
    sometimes fail transiently and the next A works); it only forgets it once that remote shows up again
    in a SYNC search, and then pairs it from scratch.
-6. Paired USB remotes keep their number ("Controller 1", "Controller 2"...) in the order they were first
-   paired, even if they reconnect in a different order. Keep each Wii Remote in a single Cemu slot: the
-   same "Controller N" in two slots makes the game see it twice and its LEDs show the last channel.
+6. USB remotes are numbered in the order they connect: the first one to connect is "Controller 1", the
+   second "Controller 2", and so on, whichever physical remote it is. Turn on first the remote you want
+   as player 1. A remote that drops and comes back while Cemu is running gets its previous number again
+   if it is still free; a remote that was not connected before takes the lowest free number.
+   Up to 8 remotes stay paired (4 can be connected at once). Pairing a ninth forgets the paired remote
+   that has gone unused the longest; that one just needs red SYNC again.
+   Keep each Wii Remote in a single Cemu slot: the same "Controller N" in two slots makes the game see
+   it twice and its LEDs show the last channel.
 7. When a game says "press HOME to add a Wii Remote" (Mario Party 10, for example), press HOME on that
    Wii Remote: Cemu does not emulate the HOME menu, so the press is turned into a disconnect/reconnect
    event, which is what the game waits for.

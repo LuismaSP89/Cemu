@@ -17,7 +17,7 @@ inline std::filesystem::path AdapterBondPath(const std::filesystem::path& legacy
     return legacy.parent_path() / ("usb-bluetooth-bonds-" + suffix + ".bin");
 }
 inline Bytes EncodeBonds(const Address& host, const std::vector<Bond>& bonds) {
-    if(bonds.size()>Session::MaxRemotes) return {};
+    if(bonds.size()>Session::MaxBonds) return {};
     Bytes data{'C','W','B','T',1}; data.insert(data.end(),host.begin(),host.end());data.push_back(static_cast<std::uint8_t>(bonds.size()));
     std::vector<Address> seen;
     for(const auto& b:bonds) {
@@ -29,7 +29,7 @@ inline Bytes EncodeBonds(const Address& host, const std::vector<Bond>& bonds) {
 }
 inline std::optional<std::vector<Bond>> DecodeBonds(std::span<const std::uint8_t> data,const Address& host) {
     if(data.size()<12 || !std::equal(data.begin(),data.begin()+5,Bytes{'C','W','B','T',1}.begin()) ||
-        ReadAddress(data,5)!=host || data[11]>Session::MaxRemotes || data.size()!=12+23u*data[11]) return {};
+        ReadAddress(data,5)!=host || data[11]>Session::MaxBonds || data.size()!=12+23u*data[11]) return {};
     std::vector<Bond> result;
     for(unsigned i=0;i<data[11];++i) {
         const auto pos=12+i*23;

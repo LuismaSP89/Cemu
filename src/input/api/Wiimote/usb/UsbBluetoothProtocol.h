@@ -55,6 +55,8 @@ struct Remote {
     std::deque<Bytes> reports;
     unsigned outstanding{};
     unsigned classOfDevice{};
+    int seat = -1;            // controller slot (0..3) held while the remote is connected, -1 otherwise
+    std::uint64_t lastUsed{}; // higher = connected more recently; orders the bond file and picks the bond to drop
     bool Ready() const { return handle != 0xffff && authenticated && control.Ready() && interrupt.Ready(); }
 };
 struct Bond { Address address{}; std::string name; std::array<std::uint8_t,16> key{}; };
@@ -64,12 +66,13 @@ struct AclPacket { Bytes data; std::uint64_t dueUs{}; };
 // Transport-independent BR/EDR HID state machine. All methods run under the host's mutex.
 class Session {
 public:
-    static constexpr size_t MaxRemotes = 4;
+    static constexpr size_t MaxRemotes = 4; // remotes connected at the same time (controller slots)
+    static constexpr size_t MaxBonds = 8;   // remotes remembered in the bond file
     void Start(std::uint64_t now) {
         m_now = now; m_ready = false; m_error.clear(); m_commands.clear(); m_acl.clear();
         m_pending = 0; m_credits = 1; m_inquiry = false; m_nextInquiry = now;
         m_inquiryCancel = false; m_closing = false; m_audioUntil = m_syncUntil = 0;
-        m_remotes.clear(); m_keys.clear(); m_bondRevision = 0;
+        m_remotes.clear(); m_keys.clear(); m_bondRevision = 0; m_useCounter = 0;
         m_rejectedNames.clear();
         m_audioQueued=m_audioRejected=0;m_lastAclDueUs=0;
         m_inquiryResults=m_nameAccepted=m_nameRejected=m_capacityRejected=0;
@@ -86,6 +89,7 @@ public:
             if (r.handle == 0xffff && r.connecting && now - r.progress > 20000) r.connecting = false;
             if (r.handle != 0xffff && !r.Ready() && now - r.progress > 15000) Disconnect(r);
         }
+        RefreshSeats();
         const auto connected = std::count_if(m_remotes.begin(), m_remotes.end(), [](const auto& r) { return r.Ready(); });
         const bool connecting=std::any_of(m_remotes.begin(),m_remotes.end(),[](const auto& r){return r.connecting || (r.handle!=0xffff && !r.Ready());});
         // New red-SYNC remotes must be discoverable even with saved players.
@@ -115,16 +119,21 @@ public:
     }
     const Address& LocalAddress() const { return m_local; }
     unsigned BondRevision() const { return m_bondRevision; }
+    // Most recently connected remote first. The order no longer decides the controller slot (see
+    // RefreshSeats); it only records which bond has gone unused the longest.
     std::vector<Bond> Bonds() const {
+        std::vector<const Remote*> order;
+        for (const auto& r : m_remotes) if (r.bonded) order.push_back(&r);
+        std::stable_sort(order.begin(), order.end(), [](const Remote* a, const Remote* b) { return a->lastUsed > b->lastUsed; });
         std::vector<Bond> result;
-        for (const auto& r : m_remotes) if (r.bonded) {
-            const auto key=m_keys.find(r.address);
-            if(key != m_keys.end()) result.push_back({r.address,r.name,key->second});
+        for (const auto* r : order) {
+            const auto key=m_keys.find(r->address);
+            if(key != m_keys.end()) result.push_back({r->address,r->name,key->second});
         }
         return result;
     }
     bool RestoreBonds(const std::vector<Bond>& bonds) {
-        if(bonds.size()>MaxRemotes || std::any_of(m_remotes.begin(),m_remotes.end(),[](const auto& r){return r.handle!=0xffff;})) return false;
+        if(bonds.size()>MaxBonds || std::any_of(m_remotes.begin(),m_remotes.end(),[](const auto& r){return r.handle!=0xffff;})) return false;
         std::vector<Address> seen;
         for(const auto& b:bonds) {
             if(!IsWiiName(b.name) || b.address==m_local || b.address==Address{} ||
@@ -132,7 +141,10 @@ public:
             seen.push_back(b.address);
         }
         m_remotes.clear(); m_keys.clear();
-        for(const auto& b:bonds) { Remote r; r.address=b.address;r.name=b.name;r.bonded=true;m_remotes.push_back(r);m_keys[b.address]=b.key; }
+        // the file lists the most recently used remote first
+        std::uint64_t recency = bonds.size();
+        for(const auto& b:bonds) { Remote r; r.address=b.address;r.name=b.name;r.bonded=true;r.lastUsed=recency--;m_remotes.push_back(r);m_keys[b.address]=b.key; }
+        m_useCounter = bonds.size();
         return true;
     }
     const std::string& Status() const { return m_status; }
@@ -200,7 +212,11 @@ public:
         auto b = std::move(r->reports.front()); r->reports.pop_front(); return b;
     }
 
-    void Event(std::span<const std::uint8_t> b) {
+    void Event(std::span<const std::uint8_t> b) { HandleEvent(b); RefreshSeats(); }
+    void AclInput(std::span<const std::uint8_t> b) { HandleAcl(b); RefreshSeats(); }
+
+private:
+    void HandleEvent(std::span<const std::uint8_t> b) {
         if (b.size() < 2 || b[1] != b.size() - 2) { ++m_malformed; return; }
         const auto event = b[0]; const auto p = b.subspan(2);
         if (event == 0x0e) {
@@ -243,18 +259,19 @@ public:
             // Some third-party remotes page the host themselves (after SYNC, 1+2 or A) instead of waiting
             // to be found by an inquiry. Take in an unknown caller with a peripheral (Wii Remote) class;
             // its name is verified once the link is up and the pairing happens on that link.
-            if (!m_closing && !r && p[9] == 1 && (cod & 0x1f00) == 0x0500 && !m_rejectedNames.contains(a)) {
-                auto reusable = std::find_if(m_remotes.begin(), m_remotes.end(), [](const auto& c) { return c.handle == 0xffff && !c.connecting && !c.bonded; });
-                if (reusable != m_remotes.end()) { m_keys.erase(reusable->address); *reusable = Remote{}; r = &*reusable; }
-                else if (m_remotes.size() < MaxRemotes) { m_remotes.emplace_back(); r = &m_remotes.back(); }
+            if (!m_closing && !r && p[9] == 1 && (cod & 0x1f00) == 0x0500 && !m_rejectedNames.contains(a) && HasRoom(nullptr)) {
+                r = Adopt();
                 if (r) { r->address = a; r->classOfDevice = cod; }
             }
+            // More remotes can be saved than can play at once: a saved remote calling in while every
+            // controller slot is in use is turned away (0x0d, limited resources) and can retry later.
+            const bool room = HasRoom(r);
             Bytes data(a.begin(), a.end());
-            if (!m_closing && r && (IsWiiName(r->name) || r->name.empty()) && p[9] == 1) {
+            if (!m_closing && r && (IsWiiName(r->name) || r->name.empty()) && p[9] == 1 && room) {
                 r->incoming=true;r->connecting=true;r->progress=m_now;CancelInquiry();m_nextInquiry=std::max(m_nextInquiry,m_now+5000);
                 data.push_back(0);Command(0x0409,data);
             }
-            else { data.push_back(0x0f); Command(0x040a, data); }
+            else { data.push_back(room ? 0x0f : 0x0d); Command(0x040a, data); }
             return;
         }
         if (event == 0x05) {
@@ -315,6 +332,7 @@ public:
                 }
                 else {
                     r->authenticated=true;r->bonded=true;r->keyRejected=false;++m_bondRevision;
+                    EnforceBondLimit(*r);
                     if (!r->incoming && !r->control.peer) OpenChannel(*r, r->control, 0x11);
                     else if (!r->incoming && r->control.Ready() && !r->interrupt.peer) OpenChannel(*r, r->interrupt, 0x13);
                 }
@@ -322,7 +340,7 @@ public:
         }
     }
 
-    void AclInput(std::span<const std::uint8_t> b) {
+    void HandleAcl(std::span<const std::uint8_t> b) {
         if (b.size() < 4 || Read16(b, 2) != b.size() - 4) { ++m_malformed; return; }
         auto* r = ByHandle(Read16(b, 0) & 0xfff); if (!r) return;
         const auto flags = (Read16(b, 0) >> 12) & 3;
@@ -344,8 +362,7 @@ public:
         }
     }
 
-private:
-    std::uint64_t m_now{}, m_deadline{}, m_nextInquiry{}, m_audioUntil{}, m_syncUntil{}, m_lastAclDueUs{};
+    std::uint64_t m_now{}, m_deadline{}, m_nextInquiry{}, m_audioUntil{}, m_syncUntil{}, m_lastAclDueUs{}, m_useCounter{};
     std::uint16_t m_pending{}, m_aclMtu{}, m_aclLimit{}, m_manufacturer{}, m_subversion{};
     std::uint8_t m_credits = 1, m_id = 0, m_hciVersion = 0;
     unsigned m_inflight{}, m_malformed{}, m_bondRevision{}, m_audioQueued{}, m_audioRejected{};
@@ -358,6 +375,8 @@ private:
     std::vector<Remote> m_remotes;
     std::map<Address, std::array<std::uint8_t, 16>> m_keys;
     std::map<Address,std::uint64_t> m_rejectedNames;
+    // Slot each remote held last, for as long as this process runs (survives an adapter restart).
+    std::map<Address,size_t> m_seats;
     std::deque<Bytes> m_commands;
     std::deque<AclPacket> m_acl;
 
@@ -383,6 +402,59 @@ private:
         if (h == 0xffff) return nullptr;
         const auto it = std::find_if(m_remotes.begin(), m_remotes.end(), [&](const auto& r) { return r.handle == h; });
         return it == m_remotes.end() ? nullptr : &*it;
+    }
+    static bool Idle(const Remote& r) { return r.handle == 0xffff && !r.connecting; }
+    // True while another link can be started or accepted without exceeding the controller slots.
+    // Entries that are only having their name looked up do not hold a slot yet.
+    bool HasRoom(const Remote* self) const {
+        const auto links = std::count_if(m_remotes.begin(), m_remotes.end(), [&](const auto& c) {
+            return &c != self && (c.handle != 0xffff || (c.connecting && (c.incoming || IsWiiName(c.name))));
+        });
+        return size_t(links) < MaxRemotes;
+    }
+    // Entry for a device seen for the first time. Saved remotes are never displaced here: a candidate
+    // only takes a spare entry, and bonds are trimmed once it has really paired (EnforceBondLimit).
+    Remote* Adopt() {
+        const auto spare = std::find_if(m_remotes.begin(), m_remotes.end(), [](const auto& c) { return Idle(c) && !c.bonded; });
+        if (spare != m_remotes.end()) { m_keys.erase(spare->address); *spare = Remote{}; return &*spare; }
+        if (m_remotes.size() >= MaxBonds + MaxRemotes) return nullptr;
+        m_remotes.emplace_back(); return &m_remotes.back();
+    }
+    // A newly paired remote may push the saved ones over the limit: forget the one that has gone
+    // unused the longest and is not connected. It only needs red SYNC again to come back.
+    void EnforceBondLimit(const Remote& keep) {
+        for (;;) {
+            const auto bonded = std::count_if(m_remotes.begin(), m_remotes.end(), [](const auto& c) { return c.bonded; });
+            if (size_t(bonded) <= MaxBonds) return;
+            Remote* oldest = nullptr;
+            for (auto& c : m_remotes) if (&c != &keep && c.bonded && Idle(c) && (!oldest || c.lastUsed < oldest->lastUsed)) oldest = &c;
+            if (!oldest) return;
+            m_keys.erase(oldest->address); m_seats.erase(oldest->address); *oldest = Remote{};
+        }
+    }
+    // Controller slots follow connection order: a remote gets the slot it held earlier in this run
+    // when that is still free, otherwise the lowest free one. The slot is given up on disconnect but
+    // remembered, so remotes that drop and come back do not swap players.
+    void RefreshSeats() {
+        for (auto& r : m_remotes) if (r.seat >= 0 && !r.Ready()) r.seat = -1;
+        for (auto& r : m_remotes) {
+            if (r.seat >= 0 || !r.Ready()) continue;
+            std::array<bool, MaxRemotes> taken{};
+            for (const auto& c : m_remotes) if (c.seat >= 0) taken[size_t(c.seat)] = true;
+            int seat = -1;
+            if (const auto kept = m_seats.find(r.address); kept != m_seats.end() && !taken[kept->second]) seat = int(kept->second);
+            else for (size_t i = 0; i < MaxRemotes; ++i) if (!taken[i]) { seat = int(i); break; }
+            if (seat < 0) continue;
+            r.seat = seat; m_seats[r.address] = size_t(seat);
+            r.lastUsed = ++m_useCounter; ++m_bondRevision;
+        }
+    }
+    std::string SeatList() const {
+        std::string list;
+        for (size_t i = 0; i < MaxRemotes; ++i)
+            if (std::any_of(m_remotes.begin(), m_remotes.end(), [&](const auto& c) { return c.seat == int(i); }))
+                list += (list.empty() ? "" : ", ") + std::to_string(i + 1);
+        return list;
     }
     static void ClearLink(Remote& r) {
         r.handle = 0xffff; r.connecting = false; r.control = {}; r.interrupt = {};
@@ -433,13 +505,13 @@ private:
             const auto a = ReadAddress(b, 0); auto* r = ByAddress(a);
             if(const auto rejected=m_rejectedNames.find(a);rejected!=m_rejectedNames.end() && m_now<rejected->second)continue;
             if (!r) {
-                const auto reusable=std::find_if(m_remotes.begin(),m_remotes.end(),[](const auto& candidate){return candidate.handle==0xffff && !candidate.connecting && !candidate.bonded;});
-                if(reusable!=m_remotes.end()){m_keys.erase(reusable->address);*reusable=Remote{};r=&*reusable;}
-                else {if(m_remotes.size()>=MaxRemotes){++m_capacityRejected;continue;}m_remotes.emplace_back();r=&m_remotes.back();}
+                r = Adopt();
+                if (!r) { ++m_capacityRejected; continue; }
                 r->address = a;
             }
             r->classOfDevice=m_lastSeenClass;
             if (r->handle != 0xffff || r->connecting) continue;
+            if (!HasRoom(r)) { ++m_capacityRejected; continue; }
             r->connecting = true; r->progress = m_now;
             CancelInquiry();
             Bytes data(a.begin(), a.end()); data.push_back(b[6]); data.push_back(0);
@@ -583,8 +655,9 @@ private:
             }
             if (!r.incoming && r.authenticated && r.control.Ready() && !r.interrupt.peer) OpenChannel(r, r.interrupt, 0x13);
             if (r.Ready()) {
+                RefreshSeats();
                 const auto count=std::count_if(m_remotes.begin(),m_remotes.end(),[](const auto& remote){return remote.Ready();});
-                m_status=std::to_string(count)+"/4 USB Wiimotes connected; "+(count==MaxRemotes?"all remote slots occupied":"red SYNC adds another remote automatically");
+                m_status=std::to_string(count)+"/4 USB Wiimotes connected as controller "+SeatList()+"; "+(count==MaxRemotes?"all remote slots occupied":"red SYNC adds another remote automatically");
             }
         }
     }

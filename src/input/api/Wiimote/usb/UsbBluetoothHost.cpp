@@ -416,10 +416,10 @@ std::vector<WiimoteDevicePtr> UsbBluetoothHost::Devices() {
     std::vector<WiimoteDevicePtr> out;
     std::scoped_lock lock(m_impl->state->mutex);
     if (m_impl->state->online) {
-        // The session keeps bonded remotes in bond-file order, so a remote's position is stable across runs.
-        const auto& remotes = m_impl->state->session.Remotes();
-        for (size_t i = 0; i < remotes.size(); ++i)
-            if (remotes[i].Ready()) out.push_back(std::make_shared<UsbRemote>(m_impl->state, remotes[i].address, i));
+        // The session hands out controller slots in connection order (see Session::RefreshSeats), so any
+        // saved remote can be any player; a remote keeps its slot for as long as it stays connected.
+        for (const auto& remote : m_impl->state->session.Remotes())
+            if (remote.Ready() && remote.seat >= 0) out.push_back(std::make_shared<UsbRemote>(m_impl->state, remote.address, size_t(remote.seat)));
     }
     return out;
 }

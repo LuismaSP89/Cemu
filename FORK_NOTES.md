@@ -114,3 +114,22 @@ No se tocaron VPAD, SDL ni DSU.
 
 Para integrarla en `main`: `git merge wiimote-bt-passthrough`. Al sincronizar con upstream, los
 conflictos esperables están en `WiimoteControllerProvider.cpp`, `padscore.cpp` e `InputManager.cpp`.
+
+Ojo al sincronizar: un merge limpio no basta. Upstream renombró `SUPPORTS_WIIMOTE` a `HAS_WIIMOTE`
+(8566e2aad) y dos bloques del port quedaron compilados en vacío sin ningún aviso. Tras cada sync,
+buscar en `src/input` y `src/gui/wxgui/input` los nombres que upstream haya cambiado.
+
+## Rama `wiimote-free-order` (11-dic-2026)
+
+Los Wii Remote por USB ya no tienen un número fijo. Cambios, todos en `src/input/api/Wiimote/usb/`:
+
+- **Orden de conexión** (`Session::RefreshSeats`): el primer mando que conecta es "Controller 1", el
+  segundo "Controller 2"... Antes el número era la posición en el fichero de emparejamientos. Un mando
+  que se cae y vuelve recupera su número si sigue libre (se recuerda mientras Cemu está abierto); un
+  mando que no había conectado en esa sesión coge el número libre más bajo.
+- **8 emparejamientos guardados, 4 conectados** (`MaxBonds` / `MaxRemotes`): antes el límite de 4
+  contaba también los guardados y un quinto mando se rechazaba. Al emparejar el noveno se olvida el
+  guardado que lleva más tiempo sin usarse y no está conectado (`EnforceBondLimit`).
+- El fichero de bonds mantiene el formato, pero ahora se ordena del más reciente al más antiguo y
+  puede tener hasta 8 entradas. Una build anterior lee bien un fichero de 4 o menos (aunque numerará
+  los mandos según ese orden nuevo) y descarta, sin sobrescribirlo, uno con más de 4.
