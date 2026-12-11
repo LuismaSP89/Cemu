@@ -431,7 +431,7 @@ void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat)
 			status.mpls.dir.Z.y = attitude[7];
 			status.mpls.dir.Z.z = attitude[8];
 
-#if SUPPORTS_WIIMOTE
+#if HAS_WIIMOTE
 			// Match get_motion_data's first enabled source; other providers retain
 			// their existing GamePad/SDL conversion and MotionSample ABI.
 			{

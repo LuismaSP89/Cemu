@@ -237,7 +237,7 @@ void EmulatedController::add_controller(std::shared_ptr<ControllerBase> controll
 void EmulatedController::set_player_led_index(size_t index)
 {
 	m_player_led_index = index;
-#ifdef SUPPORTS_WIIMOTE
+#if HAS_WIIMOTE
 	for (const auto& input : controllers_snapshot())
 		if (const auto native = std::dynamic_pointer_cast<NativeWiimoteController>(input)) native->set_player_index(index);
 #endif
