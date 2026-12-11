@@ -9,6 +9,10 @@
 #include "config/CemuConfig.h"
 #include "util/helpers/helpers.h"
 
+#ifdef _WIN32
+// struct timeval for libusb_handle_events_timeout; the PCH builds Windows.h with WIN32_LEAN_AND_MEAN, which drops winsock
+#include <winsock2.h>
+#endif
 #include <libusb.h>
 #include <atomic>
 #include <condition_variable>
