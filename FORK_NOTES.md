@@ -119,7 +119,7 @@ Ojo al sincronizar: un merge limpio no basta. Upstream renombró `SUPPORTS_WIIMO
 (8566e2aad) y dos bloques del port quedaron compilados en vacío sin ningún aviso. Tras cada sync,
 buscar en `src/input` y `src/gui/wxgui/input` los nombres que upstream haya cambiado.
 
-## Rama `wiimote-free-order` (11-dic-2026)
+## Orden libre de Wii Remotes por USB (11-dic-2026, en `main`)
 
 Los Wii Remote por USB ya no tienen un número fijo. Cambios, todos en `src/input/api/Wiimote/usb/`:
 
