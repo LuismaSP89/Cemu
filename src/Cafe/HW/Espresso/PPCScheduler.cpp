@@ -82,7 +82,9 @@ PPCInterpreter_t* PPCCore_executeCallbackInternal(uint32 functionMPTR)
 			// try to enter recompiler immediately
 			PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer);
 			// execute any remaining instructions in interpreter
-			while ((--hCPU->remainingCycles) >= 0)
+			// the callback has returned once the instruction pointer is zero (see _PPCCore_callbackExit), never
+			// interpret from there even if there are cycles left
+			while (hCPU->instructionPointer != 0 && (--hCPU->remainingCycles) >= 0)
 			{
 				PPCInterpreterSlim_executeInstruction(hCPU);
 			};

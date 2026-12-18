@@ -1,3 +1,5 @@
+#include <array>
+#include <bit>
 
 static uint32 ppc_cmp_and_mask[8] = {
 	0xfffffff0,
@@ -34,35 +36,23 @@ static inline bool ppc_carry_3(uint32 a, uint32 b, uint32 c)
 
 #define PPC_getBits(__value, __index, __bitCount) ((__value>>(31-__index))&((1<<__bitCount)-1))
 
-const static float LD_SCALE[] = {
-1.000000f, 0.500000f, 0.250000f, 0.125000f, 0.062500f, 0.031250f, 0.015625f,
-0.007813f, 0.003906f, 0.001953f, 0.000977f, 0.000488f, 0.000244f, 0.000122f,
-0.000061f, 0.000031f, 0.000015f, 0.000008f, 0.000004f, 0.000002f, 0.000001f,
-0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f,
-0.000000f, 0.000000f, 0.000000f, 0.000000f, 4294967296.000000f, 2147483648.000000f,
-1073741824.000000f, 536870912.000000f, 268435456.000000f, 134217728.000000f, 67108864.000000f,
-33554432.000000f, 16777216.000000f, 8388608.000000f, 4194304.000000f, 2097152.000000f, 1048576.000000f,
-524288.000000f, 262144.000000f, 131072.000000f, 65536.000000f, 32768.000000f, 16384.000000f,
-8192.000000f, 4096.000000f, 2048.000000f, 1024.000000f, 512.000000f, 256.000000f, 128.000000f, 64.000000f, 32.000000f,
-16.000000f, 8.000000f, 4.000000f, 2.000000f };
+// GQR scale is a signed 6-bit exponent: loads multiply by 2^-scale and stores by 2^scale
+// The tables are generated from the float bit pattern so that every entry is an exact power of two, matching what the
+// recompiler computes. Rounded decimal constants are off for small scales and zero for the smallest ones
+static constexpr std::array<float, 64> PPCMakePSQScaleTable(bool isLoad)
+{
+	std::array<float, 64> table{};
+	for (uint32 index = 0; index < 64; index++)
+	{
+		const sint32 scale = index < 32 ? (sint32)index : (sint32)index - 64;
+		const uint32 exponent = (uint32)(127 + (isLoad ? -scale : scale));
+		table[index] = std::bit_cast<float>(exponent << 23);
+	}
+	return table;
+}
 
-const static float ST_SCALE[] = {
-1.000000f, 2.000000f, 4.000000f, 8.000000f,
-16.000000f, 32.000000f, 64.000000f, 128.000000f,
-256.000000f, 512.000000f, 1024.000000f, 2048.000000f,
-4096.000000f, 8192.000000f, 16384.000000f, 32768.000000f,
-65536.000000f, 131072.000000f, 262144.000000f, 524288.000000f,
-1048576.000000f, 2097152.000000f, 4194304.000000f, 8388608.000000f,
-16777216.000000f, 33554432.000000f, 67108864.000000f, 134217728.000000f,
-268435456.000000f, 536870912.000000f, 1073741824.000000f, 2147483648.000000f,
-0.000000f, 0.000000f, 0.000000f, 0.000000f,
-0.000000f, 0.000000f, 0.000000f, 0.000000f,
-0.000000f, 0.000000f, 0.000000f, 0.000000f,
-0.000001f, 0.000002f, 0.000004f, 0.000008f,
-0.000015f, 0.000031f, 0.000061f, 0.000122f,
-0.000244f, 0.000488f, 0.000977f, 0.001953f,
-0.003906f, 0.007813f, 0.015625f, 0.031250f,
-0.062500f, 0.125000f, 0.250000f, 0.500000f };
+static constexpr std::array<float, 64> LD_SCALE = PPCMakePSQScaleTable(true);
+static constexpr std::array<float, 64> ST_SCALE = PPCMakePSQScaleTable(false);
 
 static float dequantize(uint32 data, sint32 type, uint8 scale)
 {
