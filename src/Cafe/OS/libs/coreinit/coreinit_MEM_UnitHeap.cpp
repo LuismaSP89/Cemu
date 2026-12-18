@@ -125,12 +125,13 @@ namespace coreinit
 			return;
 		heap->AcquireLock();
 		cemu_assert_debug(mem >= heap->heapStart.GetPtr() && mem < heap->heapEnd.GetPtr());
-		// add to list of free blocks
 		MEMUnitHeapBlock* releasedBlock = (MEMUnitHeapBlock*)mem;
-		releasedBlock->nextBlock = heap->firstFreeBlock;
-		heap->firstFreeBlock = releasedBlock;
+		// fill before linking. The free list pointer is stored at the start of the block and would be overwritten otherwise
 		if (heap->HasOptionFill())
 			memset(releasedBlock, coreinit::MEMGetFillValForHeap(coreinit::HEAP_FILL_TYPE::ON_FREE), heap->blockSize);
+		// add to list of free blocks
+		releasedBlock->nextBlock = heap->firstFreeBlock;
+		heap->firstFreeBlock = releasedBlock;
 		heap->ReleaseLock();
 	}
 

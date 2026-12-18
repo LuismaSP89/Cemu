@@ -282,12 +282,25 @@ void* _MEMExpHeap_AllocUsedBlockFromFreeBlock(MBlockChain2_t* blockChain, MBlock
 	return (void*)blockMemStart;
 }
 
+// Alignment requested by the guest refers to guest addresses. The host base address of the emulated memory is only
+// guaranteed to be aligned to the host allocation granularity, so align relative to it instead of aligning the host pointer
+static uintptr_t _AlignUpGuest(uintptr_t hostAddr, uintptr_t alignment)
+{
+	const uintptr_t base = (uintptr_t)memory_base;
+	return base + ((hostAddr - base + alignment - 1) & ~(alignment - 1));
+}
+
+static uintptr_t _AlignDownGuest(uintptr_t hostAddr, uintptr_t alignment)
+{
+	const uintptr_t base = (uintptr_t)memory_base;
+	return base + ((hostAddr - base) & ~(alignment - 1));
+}
+
 void* _MEMExpHeap_AllocFromTail(MEMHeapHandle heap, uint32 size, int alignment)
 {
 	MEMExpHeapHead2* expHeap = (MEMExpHeapHead2*)heap;
 
 	const bool searchForFirstEntry = (expHeap->expHeapHead.fields&1) == MEM_EXPHEAP_ALLOC_MODE_FIRST;
-	const int alignmentMinusOne = alignment - 1;
 
 	MBlock2_t* freeBlock = nullptr;
 	uintptr_t blockMemStart = 0;
@@ -298,7 +311,9 @@ void* _MEMExpHeap_AllocFromTail(MEMHeapHandle heap, uint32 size, int alignment)
 		const uintptr_t blockMemory = MBLOCK_GET_MEMORY(findBlock);
 
 		const uint32 dataSize = (uint32)findBlock->dataSize;
-		const uintptr_t alignedEndBlockMemory = (blockMemory + dataSize - size) & ~alignmentMinusOne;
+		if (dataSize < size)
+			continue;
+		const uintptr_t alignedEndBlockMemory = _AlignDownGuest(blockMemory + dataSize - size, (uintptr_t)alignment);
 		
 		if (alignedEndBlockMemory < blockMemory)
 			continue;
@@ -329,7 +344,6 @@ void* _MEMExpHeap_AllocFromHead(MEMHeapHandle heap, uint32 size, int alignment)
 	MEMExpHeapHead2* expHeap = (MEMExpHeapHead2*)heap;
 
 	const bool searchForFirstEntry = (expHeap->expHeapHead.fields&1) == MEM_EXPHEAP_ALLOC_MODE_FIRST;
-	const int alignmentMinusOne = alignment - 1;
 
 	MBlock2_t* freeBlock = nullptr;
 	uintptr_t blockMemStart = 0;
@@ -338,7 +352,7 @@ void* _MEMExpHeap_AllocFromHead(MEMHeapHandle heap, uint32 size, int alignment)
 	for (MBlock2_t* findBlock = expHeap->expHeapHead.chainFreeBlocks.headMBlock.GetPtr(); findBlock != nullptr; findBlock = findBlock->nextBlock.GetPtr())
 	{
 		const uintptr_t blockMemory = MBLOCK_GET_MEMORY(findBlock);
-		const uintptr_t alignedBlockMemory = (blockMemory + alignmentMinusOne) & ~alignmentMinusOne;
+		const uintptr_t alignedBlockMemory = _AlignUpGuest(blockMemory, (uintptr_t)alignment);
 		const uint32 dataSize = (uint32)findBlock->dataSize;
 
 		if (dataSize < alignedBlockMemory - blockMemory + size)
@@ -685,7 +699,6 @@ uint32 MEMGetAllocatableSizeForExpHeapEx(MEMHeapHandle heap, sint32 alignment)
 	heap->AcquireLock();
 
 	MEMExpHeapHead2* exp_heap = (MEMExpHeapHead2*)heap;
-	const sint32 alignment_minus_one = alignment - 1;
 
 	uint32 smallest_alignment_space = -1;
 	for(auto free_block = exp_heap->expHeapHead.chainFreeBlocks.headMBlock; free_block; free_block = free_block->nextBlock)
@@ -694,7 +707,7 @@ uint32 MEMGetAllocatableSizeForExpHeapEx(MEMHeapHandle heap, sint32 alignment)
 		const uintptr_t block_memory = MBLOCK_GET_MEMORY(block);
 		const uintptr_t block_end = MBLOCK_GET_END(block);
 
-		const uintptr_t aligned_memory = (block_memory + alignment_minus_one) & ~alignment_minus_one;
+		const uintptr_t aligned_memory = _AlignUpGuest(block_memory, (uintptr_t)alignment);
 		if (aligned_memory >= block_end)
 			continue;
 
