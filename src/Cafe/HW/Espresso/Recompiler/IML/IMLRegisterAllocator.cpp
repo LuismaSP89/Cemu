@@ -430,8 +430,10 @@ struct IMLRALivenessTimeline
 };
 
 // mark occupied registers by any overlapping range as unavailable in physRegSet
-void PPCRecRA_MaskOverlappingPhysRegForGlobalRange(raLivenessRange* range2, IMLPhysRegisterSet& physRegSet)
+// returns false if cancelled
+bool PPCRecRA_MaskOverlappingPhysRegForGlobalRange(raLivenessRange* range2, IMLPhysRegisterSet& physRegSet, const IMLRegisterAllocatorParameters& raParam)
 {
+	uint32 pollCounter = 0;
 	auto clusterRanges = range2->GetAllSubrangesInCluster();
 	for (auto& subrange : clusterRanges)
 	{
@@ -439,6 +441,9 @@ void PPCRecRA_MaskOverlappingPhysRegForGlobalRange(raLivenessRange* range2, IMLP
 		raLivenessRange* subrangeItr = imlSegment->raInfo.linkedList_allSubranges;
 		while (subrangeItr)
 		{
+			// on very large functions this walk is where most of the time goes, so poll for cancellation here
+			if ((++pollCounter & 0xFF) == 0 && raParam.IsCancelled())
+				return false;
 			if (subrange == subrangeItr)
 			{
 				// next
@@ -454,6 +459,7 @@ void PPCRecRA_MaskOverlappingPhysRegForGlobalRange(raLivenessRange* range2, IMLP
 			subrangeItr = subrangeItr->link_allSegmentRanges.next;
 		}
 	}
+	return true;
 }
 
 bool _livenessRangeStartCompare(raLivenessRange* lhs, raLivenessRange* rhs)
@@ -1176,7 +1182,8 @@ bool IMLRA_AssignSegmentRegisters(IMLRegisterAllocatorContext& ctx, ppcImlGenCon
 		if (candidatePhysRegSet.HasAnyAvailable())
 		{
 			// check for overlaps on a global scale (subrangeItr can be part of a larger range cluster across multiple segments)
-			PPCRecRA_MaskOverlappingPhysRegForGlobalRange(subrangeItr, candidatePhysRegSet);
+			if (!PPCRecRA_MaskOverlappingPhysRegForGlobalRange(subrangeItr, candidatePhysRegSet, *ctx.raParam))
+				return false; // cancelled, the caller checks for this
 		}
 		// some target instructions may enforce specific registers (e.g. common on X86 where something like SHL <reg>, CL forces CL as the count register)
 		// we determine the list of allowed registers here
@@ -1245,7 +1252,8 @@ bool IMLRA_AssignSegmentRegisters(IMLRegisterAllocatorContext& ctx, ppcImlGenCon
 	return true;
 }
 
-void IMLRA_AssignRegisters(IMLRegisterAllocatorContext& ctx, ppcImlGenContext_t* ppcImlGenContext)
+// returns false if cancelled
+bool IMLRA_AssignRegisters(IMLRegisterAllocatorContext& ctx, ppcImlGenContext_t* ppcImlGenContext)
 {
 	// start with frequently executed segments first
 	sint32 maxLoopDepth = 0;
@@ -1275,6 +1283,9 @@ void IMLRA_AssignRegisters(IMLRegisterAllocatorContext& ctx, ppcImlGenContext_t*
 
 	while (true)
 	{
+		// IMLRA_AssignSegmentRegisters also returns false when cancelled, which lands here on the next pass
+		if (ctx.raParam->IsCancelled())
+			return false;
 		bool done = false;
 		for (sint32 d = maxLoopDepth; d >= 0; d--)
 		{
@@ -1292,6 +1303,7 @@ void IMLRA_AssignRegisters(IMLRegisterAllocatorContext& ctx, ppcImlGenContext_t*
 		if (done)
 			break;
 	}
+	return !ctx.raParam->IsCancelled();
 }
 
 void IMLRA_ReshapeForRegisterAllocation(ppcImlGenContext_t* ppcImlGenContext)
@@ -2184,7 +2196,7 @@ static void DbgVerifyAllRanges(IMLRegisterAllocatorContext& ctx)
 #endif
 }
 
-void IMLRegisterAllocator_AllocateRegisters(ppcImlGenContext_t* ppcImlGenContext, IMLRegisterAllocatorParameters& raParam)
+bool IMLRegisterAllocator_AllocateRegisters(ppcImlGenContext_t* ppcImlGenContext, IMLRegisterAllocatorParameters& raParam)
 {
 	IMLRegisterAllocatorContext ctx;
 	ctx.raParam = &raParam;
@@ -2195,10 +2207,16 @@ void IMLRegisterAllocator_AllocateRegisters(ppcImlGenContext_t* ppcImlGenContext
 	ctx.perSegmentAbstractRanges.resize(ppcImlGenContext->segmentList2.size());
 	IMLRA_CalculateLivenessRanges(ctx);
 	IMLRA_ProcessFlowAndCalculateLivenessRanges(ctx);
-	IMLRA_AssignRegisters(ctx, ppcImlGenContext);
+	if (!IMLRA_AssignRegisters(ctx, ppcImlGenContext))
+	{
+		// cancelled (recompiler is shutting down). Registers are only partially assigned, discard everything
+		IMLRA_DeleteAllRanges(ppcImlGenContext);
+		return false;
+	}
 	DbgVerifyAllRanges(ctx);
 	IMLRA_AnalyzeRangeDataFlow(ppcImlGenContext);
 	IMLRA_GenerateMoveInstructions(ctx);
 
 	IMLRA_DeleteAllRanges(ppcImlGenContext);
+	return true;
 }

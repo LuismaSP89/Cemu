@@ -120,6 +120,14 @@ struct IMLRegisterAllocatorParameters
 
 	IMLPhysRegisterSet perTypePhysPool[stdx::to_underlying(IMLRegFormat::TYPE_COUNT)];
 	std::unordered_map<IMLRegID, IMLName> regIdToName;
+	// optional. When set and it becomes true, register allocation is abandoned as soon as possible
+	const std::atomic_bool* cancelRequested{nullptr};
+
+	bool IsCancelled() const
+	{
+		return cancelRequested && cancelRequested->load(std::memory_order_relaxed);
+	}
 };
 
-void IMLRegisterAllocator_AllocateRegisters(ppcImlGenContext_t* ppcImlGenContext, IMLRegisterAllocatorParameters& raParam);
+// returns false if allocation was cancelled via raParam.cancelRequested. The IML is not usable in that case
+bool IMLRegisterAllocator_AllocateRegisters(ppcImlGenContext_t* ppcImlGenContext, IMLRegisterAllocatorParameters& raParam);

@@ -286,9 +286,12 @@ PPCRecFunction_t* PPCRecompiler_recompileFunction(PPCFunctionBoundaryTracker::PP
 	return ppcRecFunc;
 }
 
-void PPCRecompiler_NativeRegisterAllocatorPass(ppcImlGenContext_t& ppcImlGenContext)
+// returns false if cancelled because the recompiler is shutting down
+bool PPCRecompiler_NativeRegisterAllocatorPass(ppcImlGenContext_t& ppcImlGenContext)
 {
 	IMLRegisterAllocatorParameters raParam;
+	// register allocation of a huge function can take seconds, let PPCRecompiler_Shutdown() interrupt it
+	raParam.cancelRequested = &s_ppcRecompilerState.workerThreadStopSignal;
 
 	for (auto& it : ppcImlGenContext.mappedRegs)
 		raParam.regIdToName.try_emplace(it.second.GetRegID(), it.first);
@@ -339,7 +342,7 @@ void PPCRecompiler_NativeRegisterAllocatorPass(ppcImlGenContext_t& ppcImlGenCont
 		fprPhysPool.SetAvailable(i);
 #endif
 
-	IMLRegisterAllocator_AllocateRegisters(&ppcImlGenContext, raParam);
+	return IMLRegisterAllocator_AllocateRegisters(&ppcImlGenContext, raParam);
 }
 
 bool PPCRecompiler_ApplyIMLPasses(ppcImlGenContext_t& ppcImlGenContext)
@@ -357,7 +360,8 @@ bool PPCRecompiler_ApplyIMLPasses(ppcImlGenContext_t& ppcImlGenContext)
 
 	IMLOptimizer_OptimizeSinglePrecisionStores(ppcImlGenContext);
 
-	PPCRecompiler_NativeRegisterAllocatorPass(ppcImlGenContext);
+	if (!PPCRecompiler_NativeRegisterAllocatorPass(ppcImlGenContext))
+		return false;
 
 	return true;
 }

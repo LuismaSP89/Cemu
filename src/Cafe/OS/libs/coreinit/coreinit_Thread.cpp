@@ -1216,7 +1216,10 @@ namespace coreinit
 		bool isMainCore = g_isMulticoreMode == false || t_assignedCoreIndex == 1;
 		sint32 coreIndex = t_assignedCoreIndex;
 		__OSUnlockScheduler();
-		while (true)
+		// every core has to observe the stop flag here. The main core never blocks on the semaphore, so if it is
+		// idle with no runnable guest thread when the scheduler is stopped it would otherwise spin forever and
+		// OSSchedulerEnd() would never return from joining it
+		while (sSchedulerActive.load(std::memory_order::relaxed))
 		{
 			if (!g_coreRunQueueThreadCount[coreIndex].isZero()) // avoid hammering the lock on the main core if there is no runable thread
 			{
@@ -1239,10 +1242,9 @@ namespace coreinit
 			{
 				// wait for semaphore (only in multicore mode)
 				g_coreRunQueueThreadCount[t_assignedCoreIndex].waitUntilNonZero();
-				if (!sSchedulerActive.load(std::memory_order::relaxed))
-					Fiber::Switch(*t_schedulerFiber); // switch back to original thread to exit
 			}
 		}
+		Fiber::Switch(*t_schedulerFiber); // switch back to original thread to exit
 	}
 
 	void __OSThreadSwitchToNext()
