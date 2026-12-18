@@ -133,3 +133,30 @@ Los Wii Remote por USB ya no tienen un número fijo. Cambios, todos en `src/inpu
 - El fichero de bonds mantiene el formato, pero ahora se ordena del más reciente al más antiguo y
   puede tener hasta 8 entradas. Una build anterior lee bien un fichero de 4 o menos (aunque numerará
   los mandos según ese orden nuevo) y descarta, sin sobrescribirlo, uno con más de 4.
+
+## Arreglos genéricos adaptados de CemuX (18-dic-2026, en `main`)
+
+Revisado CemuX v1.3.2 (GamesExObscura/CemuX, MPL-2.0). Casi todo lo que añade son parches por juego
+atados a título + versión + hash del RPX y funciones grandes solo-Windows (HOME nativo, Double Shot,
+enlace con 3DS), que no se han traído. Sí se han adaptado estos arreglos genéricos, un commit cada uno:
+
+- **Botones del Wii Remote al conectar** (`src/input/api/Controller.cpp`): el botón que estuviera
+  pulsado al calibrar el mando (A, 1+2 al encenderlo) quedaba anulado toda la sesión. Ya no se
+  filtran botones "en reposo" para la API Wiimote. No toca el emparejamiento ni el passthrough USB.
+- **Cierre** (`coreinit_Thread.cpp`, `PPCRecompiler.cpp`, `IML/IMLRegisterAllocator.*`): el núcleo
+  principal en reposo no miraba la bandera de parada del planificador y el recompilador no podía
+  cancelar una función a medias, así que Cemu podía quedarse colgado al cerrar un juego.
+- **Fechas de ficheros** (`Filesystem/fsc.*`, `fscDeviceHostFS.*`, `IOSU/fsa/iosu_fsa.cpp`):
+  `FSGetStat`/`FSReadDir` devuelven la fecha de creación y modificación de los ficheros del host
+  (guardados), en hora local como el reloj emulado. La conversión a hora local es propia, no de CemuX.
+- **Heaps de coreinit** (`coreinit_MEM_UnitHeap.cpp`, `coreinit_MEM_ExpHeap.cpp`): el relleno al
+  liberar pisaba el enlace de la lista libre; la alineación se calcula sobre la dirección del guest.
+- **Intérprete** (`PPCInterpreterHelper.h`, `PPCScheduler.cpp`): tablas de escala PSQ exactas (como
+  el recompilador) y no seguir interpretando cuando un callback ya ha retornado.
+
+No hizo falta traer (upstream ya lo tiene): rangos múltiples en la invalidación del recompilador
+(922f617) y la reutilización del sysheap. Descartado: la comprobación de `vkBindImageMemory`, que
+en CemuX depende de cambios en `LatteTextureVk.cpp` que no se han portado.
+
+Al sincronizar con upstream, los conflictos probables están en `IMLRegisterAllocator.cpp` y
+`coreinit_Thread.cpp`. Si upstream arregla alguno por su cuenta, quedarse con la versión de upstream.
