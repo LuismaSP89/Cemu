@@ -4,6 +4,59 @@
 
 #include "Common/FileStream.h"
 
+#if !BOOST_OS_WINDOWS
+#include <sys/stat.h>
+#include <time.h>
+#endif
+
+// Query creation and modification time of a host file or directory and convert them to FSTime (microseconds since 1980-01-01)
+// The emulated clock runs on host local time (see CafeSystem), so the timestamps are converted to local time as well
+static FSCTimestamps _GetHostTimestamps(const fs::path& path)
+{
+	FSCTimestamps timestamps;
+#if BOOST_OS_WINDOWS
+	WIN32_FILE_ATTRIBUTE_DATA attr{};
+	if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr))
+		return timestamps;
+	auto convert = [](const FILETIME& ftUtc) -> uint64
+	{
+		// go through SYSTEMTIME so that the daylight saving rules of that date are applied
+		SYSTEMTIME stUtc, stLocal;
+		FILETIME ftLocal;
+		if (!FileTimeToSystemTime(&ftUtc, &stUtc) || !SystemTimeToTzSpecificLocalTime(nullptr, &stUtc, &stLocal) || !SystemTimeToFileTime(&stLocal, &ftLocal))
+			return 0;
+		const uint64 ticks = ((uint64)ftLocal.dwHighDateTime << 32) | (uint64)ftLocal.dwLowDateTime; // 100ns units since 1601-01-01
+		const uint64 ticksUntil1980 = 119600064000000000ULL;
+		return ticks >= ticksUntil1980 ? (ticks - ticksUntil1980) / 10ULL : 0;
+	};
+	timestamps.created = convert(attr.ftCreationTime);
+	timestamps.modified = convert(attr.ftLastWriteTime);
+#else
+	struct stat st{};
+	if (stat(path.c_str(), &st) != 0)
+		return timestamps;
+	auto convert = [](time_t utcSeconds, long nanoseconds) -> uint64
+	{
+		struct tm lt{};
+		if (!localtime_r(&utcSeconds, &lt))
+			return 0;
+		const sint64 localSeconds = (sint64)timegm(&lt);
+		const sint64 secondsUntil1980 = 315532800LL;
+		if (localSeconds < secondsUntil1980 || nanoseconds < 0)
+			return 0;
+		return (uint64)(localSeconds - secondsUntil1980) * 1000000ULL + (uint64)nanoseconds / 1000ULL;
+	};
+#if BOOST_OS_MACOS
+	timestamps.created = convert(st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec);
+	timestamps.modified = convert(st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec);
+#else
+	// stat() has no creation time here (st_ctime is the inode change time), leave it as unknown
+	timestamps.modified = convert(st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+#endif
+#endif
+	return timestamps;
+}
+
 /* FSCVirtualFile implementation for HostFS */
 
 FSCVirtualFile_Host::~FSCVirtualFile_Host()
@@ -116,6 +169,13 @@ void FSCVirtualFile_Host::fscSetFileLength(uint64 endOffset)
 		cemuLog_log(LogType::Force, "fscSetFileLength: Failed to set size to 0x{:x}", endOffset);
 }
 
+FSCTimestamps FSCVirtualFile_Host::fscGetTimestamps()
+{
+	if (!m_path)
+		return {};
+	return _GetHostTimestamps(*m_path);
+}
+
 bool FSCVirtualFile_Host::fscDirNext(FSCDirEntry* dirEntry)
 {
 	if (m_type != FSC_TYPE_DIRECTORY)
@@ -152,6 +212,7 @@ bool FSCVirtualFile_Host::fscDirNext(FSCDirEntry* dirEntry)
 		dirEntry->isFile = true;
 		dirEntry->fileSize = entry.file_size();
 	}
+	dirEntry->timestamps = _GetHostTimestamps(entry.path());
 
 	(*m_dirIterator)++;
 	return true;
@@ -192,6 +253,7 @@ FSCVirtualFile* FSCVirtualFile_Host::OpenFile(const fs::path& path, FSC_ACCESS_F
 		{
 			FSCVirtualFile_Host* vf = new FSCVirtualFile_Host(FSC_TYPE_FILE);
 			vf->m_fs = fs;
+			vf->m_path.reset(new std::filesystem::path(path));
 			vf->m_isWritable = writeAccessRequested;
 			vf->m_fileSize = fs->GetSize();
 			fscStatus = FSC_STATUS_OK;

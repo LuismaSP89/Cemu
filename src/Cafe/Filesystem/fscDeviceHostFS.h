@@ -17,6 +17,7 @@ public:
 	uint64 fscGetSeek() override;
 	void fscSetFileLength(uint64 endOffset) override;
 	bool fscDirNext(FSCDirEntry* dirEntry) override;
+	FSCTimestamps fscGetTimestamps() override;
 
 private:
 	FSCVirtualFile_Host(uint32 type) : m_type(type) {};
@@ -28,7 +29,8 @@ private:
 	uint64 m_seek{ 0 };
 	uint64 m_fileSize{ 0 };
 	bool m_isWritable{ false };
-	// directory
+	// file and directory
 	std::unique_ptr<std::filesystem::path> m_path{};
+	// directory
 	std::unique_ptr<std::filesystem::directory_iterator> m_dirIterator{};
 };

@@ -390,6 +390,10 @@ namespace iosu
 			}
 			fsStatOut->permissions = 0x777; // format matches unix (fstat) permissions?
 			fsStatOut->flag = statFlag;
+			// only host files (e.g. saves) have timestamps, for everything else these stay zero
+			FSCTimestamps timestamps = fsc_getTimestamps(fscFile);
+			fsStatOut->createdTime = timestamps.created;
+			fsStatOut->modifiedTime = timestamps.modified;
 			return true;
 		}
 
@@ -557,6 +561,7 @@ namespace iosu
 			if (fsc_nextDir(fscFile, &fscDirEntry) == false)
 				return FSA_RESULT::END_OF_DIRECTORY;
 			strcpy(dirEntryOut->name, fscDirEntry.path);
+			memset(&dirEntryOut->stat, 0x00, sizeof(FSStat_t));
 			FSFlag statFlag = FSFlag::NONE;
 			dirEntryOut->stat.size = 0;
 			if (fscDirEntry.isDirectory)
@@ -570,6 +575,8 @@ namespace iosu
 			}
 			dirEntryOut->stat.flag = statFlag;
 			dirEntryOut->stat.permissions = 0x777;
+			dirEntryOut->stat.createdTime = fscDirEntry.timestamps.created;
+			dirEntryOut->stat.modifiedTime = fscDirEntry.timestamps.modified;
 			return FSA_RESULT::OK;
 		}
 

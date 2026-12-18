@@ -42,6 +42,14 @@ DEFINE_ENUM_FLAG_OPERATORS(FSC_ACCESS_FLAG);
 #define FSC_MAX_DIR_NAME_LENGTH			(256)
 #define FSC_MAX_DEVICE_PATH_LENGTH		((std::max)(260,FSA_PATH_SIZE_MAX))	// max length for FSC device paths (should be at least equal or greater than supported by host filesystem)
 
+// file timestamps in FSTime format: microseconds since 1980-01-01 00:00. Zero means unknown
+// like the emulated system clock these are local time, not UTC
+struct FSCTimestamps
+{
+	uint64 created{};
+	uint64 modified{};
+};
+
 struct FSCDirEntry
 {
 	char path[FSC_MAX_DIR_NAME_LENGTH];
@@ -49,6 +57,7 @@ struct FSCDirEntry
 	bool isDirectory;
 	bool isFile;
 	uint32 fileSize;
+	FSCTimestamps timestamps{}; // only filled in by devices which track timestamps
 
 	std::string_view GetPath()
 	{
@@ -118,6 +127,12 @@ struct FSCVirtualFile
 		return 0;
 	}
 
+	// returns zeroed timestamps if the device doesn't track them
+	virtual FSCTimestamps fscGetTimestamps()
+	{
+		return {};
+	}
+
 	virtual uint32 fscWriteData(void* buffer, uint32 size)
 	{
 		cemu_assert_unimplemented();
@@ -184,6 +199,7 @@ bool fsc_remove(const char* path, sint32* fscStatus);
 bool fsc_nextDir(FSCVirtualFile* fscFile, FSCDirEntry* dirEntry);
 void fsc_close(FSCVirtualFile* fscFile);
 uint32 fsc_getFileSize(FSCVirtualFile* fscFile);
+FSCTimestamps fsc_getTimestamps(FSCVirtualFile* fscFile);
 uint32 fsc_getFileSeek(FSCVirtualFile* fscFile);
 void fsc_setFileSeek(FSCVirtualFile* fscFile, uint32 newSeek);
 void fsc_setFileLength(FSCVirtualFile* fscFile, uint32 newEndOffset);

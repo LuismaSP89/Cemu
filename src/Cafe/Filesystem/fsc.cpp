@@ -296,6 +296,18 @@ public:
 		dirIterator = nullptr;
 	}
 
+	FSCTimestamps fscGetTimestamps() override
+	{
+		// use the first mapped folder which knows its timestamps
+		for (auto& itr : m_folders)
+		{
+			FSCTimestamps timestamps = itr->fscGetTimestamps();
+			if (timestamps.created != 0 || timestamps.modified != 0)
+				return timestamps;
+		}
+		return {};
+	}
+
 	~FSCVirtualFileDirectoryIterator()
 	{
 		// dirIterator is deleted in base constructor
@@ -347,8 +359,13 @@ private:
 		fscEnter();
 		for (auto& itr : m_folders)
 		{
-			while (itr->fscDirNext(&dirEntry))
+			while (true)
+			{
+				dirEntry.timestamps = {}; // not every device sets these
+				if (!itr->fscDirNext(&dirEntry))
+					break;
 				addUniqueDirEntry(dirEntry);
+			}
 		}
 		for (sint32 prio = FSC_PRIORITY_COUNT - 1; prio >= 0; prio--)
 		{
@@ -484,6 +501,7 @@ bool fsc_nextDir(FSCVirtualFile* fscFile, FSCDirEntry* dirEntry)
 		fscLeave();
 		return false;
 	}
+	dirEntry->timestamps = {}; // not every device sets these
 	bool r = fscFile->fscDirNext(dirEntry);
 	fscLeave();
 	return r;
@@ -561,6 +579,17 @@ void fsc_close(FSCVirtualFile* fscFile)
 uint32 fsc_getFileSize(FSCVirtualFile* fscFile)
 {
 	return (uint32)fscFile->fscQueryValueU64(FSC_QUERY_SIZE);
+}
+
+/*
+ * Returns creation and modification time of the file or directory, zero if not known
+ */
+FSCTimestamps fsc_getTimestamps(FSCVirtualFile* fscFile)
+{
+	fscEnter();
+	FSCTimestamps timestamps = fscFile->fscGetTimestamps();
+	fscLeave();
+	return timestamps;
 }
 
 /*
