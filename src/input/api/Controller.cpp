@@ -28,7 +28,11 @@ const ControllerState& ControllerBase::update_state()
 	ControllerState result = raw_state();
 
 	// ignore default buttons
-	result.buttons.UnsetButtons(m_default_state.buttons);
+	// Wii Remote buttons have no resting offset, and a remote is usually woken up or reconnected by pressing
+	// a button (A, 1+2). If that button is still held when the controller is calibrated it must not be
+	// filtered out for the rest of the session
+	if (api() != InputAPI::Wiimote)
+		result.buttons.UnsetButtons(m_default_state.buttons);
 	// apply deadzone and range and ignore default axis values
 	auto settings = get_settings();
 	apply_axis_setting(result.axis, m_default_state.axis, settings.axis);
