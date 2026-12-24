@@ -114,7 +114,12 @@ if (HAS_WIIMOTE)
 			api/Wiimote/usb/UsbBluetoothPcm.h
 			api/Wiimote/usb/UsbBluetoothProtocol.h
 			api/Wiimote/usb/UsbBluetoothTrace.h)
-		find_package(libusb MODULE REQUIRED)
+		# SDL3's static config can already have loaded cmake/Findlibusb.cmake (its find_package(LibUSB)
+		# matches that file on a case-insensitive file system), and the module cannot create the
+		# libusb::libusb alias a second time.
+		if (NOT TARGET libusb::libusb)
+			find_package(libusb MODULE REQUIRED)
+		endif ()
 		target_link_libraries(CemuInput PRIVATE libusb::libusb Crypt32)
 	endif ()
 
