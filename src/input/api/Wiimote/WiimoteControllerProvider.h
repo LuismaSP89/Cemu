@@ -18,6 +18,7 @@
 #include "input/api/ControllerState.h"
 
 #include <list>
+#include <unordered_map>
 #include <span>
 #include <variant>
 #include <boost/ptr_container/ptr_vector.hpp>
@@ -177,6 +178,18 @@ private:
 
 	void calibrate(size_t index);
 	IRMode set_ir_camera(size_t index, WiimoteState& state);
+
+	// Player LED asked for on each slot. A remote forgets its LEDs (they go back to blinking) whenever
+	// it reconnects, so the request outlives the device and is replayed, see restore_led().
+	struct LedRequest
+	{
+		uint8 mask = 0;
+		uint8 resends = 0;
+		std::chrono::steady_clock::time_point last_resend{};
+	};
+	std::mutex m_led_mutex;
+	std::unordered_map<size_t, LedRequest> m_leds;
+	void restore_led(size_t index, std::optional<uint8> reported);
 
 	void send_packet(size_t index, std::vector<uint8> data,bool restoreReport=false);
 	void send_read_packet(size_t index, MemoryType type, RegisterAddress address, uint16 size);

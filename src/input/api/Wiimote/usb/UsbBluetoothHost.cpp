@@ -100,6 +100,8 @@ struct Connection {
     std::array<Slot, 4> slots{};
     Bytes eventBytes, aclBytes;
     bool running = false, failed = false, claimed = false, identityLogged = false;
+    bool wasReady = false; // the adapter finished initialising at least once on this connection
+    std::string failure;   // what broke the transport first, for the log
     bool bondsLoaded=false,bondsWritable=false;
     unsigned bondRevision=0;
     OutputTiming timing;
@@ -109,6 +111,24 @@ struct Connection {
     std::filesystem::path bondPath;
 
     explicit Connection(std::shared_ptr<Shared> shared, SessionTrace& sessionTrace) : state(std::move(shared)), trace(sessionTrace) {}
+    void Fail(std::string reason) {
+        if (!failed) failure = std::move(reason);
+        failed = true;
+    }
+    static const char* KindName(unsigned kind) {
+        static constexpr std::array<const char*, 4> names{"HCI event input", "ACL input", "HCI command", "ACL output"};
+        return kind < names.size() ? names[kind] : "transfer";
+    }
+    static const char* StatusName(libusb_transfer_status status) {
+        switch (status) {
+        case LIBUSB_TRANSFER_ERROR: return "I/O error";
+        case LIBUSB_TRANSFER_TIMED_OUT: return "timed out";
+        case LIBUSB_TRANSFER_STALL: return "stalled";
+        case LIBUSB_TRANSFER_NO_DEVICE: return "adapter unplugged";
+        case LIBUSB_TRANSFER_OVERFLOW: return "overflow";
+        default: return "failed";
+        }
+    }
     void Status(std::string text) {
         {
             std::scoped_lock lock(state->mutex);
@@ -193,20 +213,22 @@ struct Connection {
         slot.active = false;
         if(slot.kind==3 && slot.speaker && c.running) c.timing.Complete(Microseconds()-slot.submittedUs,t->status==LIBUSB_TRANSFER_COMPLETED);
         if (t->status == LIBUSB_TRANSFER_COMPLETED) {
-            if (slot.kind < 2 && t->actual_length > 0 && c.running) {
-                c.Feed(slot.kind == 0, std::span(slot.buffer.data(), size_t(t->actual_length)));
+            if (slot.kind < 2 && c.running) {
+                // an empty completion carries no data but the endpoint must keep being read
+                if (t->actual_length > 0) c.Feed(slot.kind == 0, std::span(slot.buffer.data(), size_t(t->actual_length)));
                 if (!c.failed) c.Submit(slot);
             }
-        } else if (t->status != LIBUSB_TRANSFER_CANCELLED && c.running) c.failed = true;
+        } else if (t->status != LIBUSB_TRANSFER_CANCELLED && c.running) c.Fail(std::string(KindName(slot.kind)) + " " + StatusName(t->status));
     }
     void Submit(Slot& slot) {
         slot.submittedUs=Microseconds();
-        if (libusb_submit_transfer(slot.transfer) == 0) {slot.active = true;if(slot.kind==3 && slot.speaker){++timing.submitted;timing.Deadline(slot.submittedUs,slot.dueUs);}}
-        else failed = true;
+        const int submitted = libusb_submit_transfer(slot.transfer);
+        if (submitted == 0) {slot.active = true;if(slot.kind==3 && slot.speaker){++timing.submitted;timing.Deadline(slot.submittedUs,slot.dueUs);}}
+        else Fail(std::string(KindName(slot.kind)) + " not accepted: " + libusb_error_name(submitted));
     }
     void Feed(bool events, std::span<const std::uint8_t> bytes) {
         auto& pending = events ? eventBytes : aclBytes;
-        if (pending.size() + bytes.size() > 8192) { failed = true; return; }
+        if (pending.size() + bytes.size() > 8192) { Fail(std::string(events ? "HCI event" : "ACL") + " stream overflow"); return; }
         pending.insert(pending.end(), bytes.begin(), bytes.end());
         const size_t header = events ? 2 : 4;
         size_t used = 0;
@@ -214,7 +236,7 @@ struct Connection {
         while (pending.size() - used >= header) {
             const auto view = std::span(pending).subspan(used);
             const size_t n = header + (events ? view[1] : Read16(view, 2));
-            if (n > (events ? 257u : 2048u)) { failed = true; break; }
+            if (n > (events ? 257u : 2048u)) { Fail(std::string("oversized ") + (events ? "HCI event" : "ACL packet")); break; }
             if (view.size() < n) break;
             if (events) {
                 trace.Event(view.first(n));
@@ -274,6 +296,7 @@ struct Connection {
                 }
             }
             status = state->session.Status();
+            wasReady |= state->session.Ready();
             if (!state->session.Error().empty()) { status = state->session.Error(); failed = true; }
             if (!failed && !slots[2].active) command = state->session.TakeCommand();
             if (!failed && !slots[3].active) {acl = state->session.TakeAcl(Microseconds());aclDueUs=state->session.LastAclDueUs();}
@@ -307,11 +330,11 @@ struct Connection {
         // Don't use a coarse libusb timeout to clock10ms audio packets.
         timeval wait{0, timedAudio?0:2000};
         const auto result = libusb_handle_events_timeout(context, &wait);
-        if (result < 0 && result != LIBUSB_ERROR_INTERRUPTED) failed = true;
+        if (result < 0 && result != LIBUSB_ERROR_INTERRUPTED) Fail(std::string("USB event handling: ") + libusb_error_name(result));
         if(timedAudio && !failed)outputWait.WaitUntil(std::chrono::steady_clock::now()+std::chrono::microseconds(500),true);
         if (failed) {
             std::string error;
-            { std::scoped_lock lock(state->mutex); if (state->session.Error().empty()) state->session.TransportFailed(); error = state->session.Error(); }
+            { std::scoped_lock lock(state->mutex); if (state->session.Error().empty()) state->session.TransportFailed(failure); error = state->session.Error(); }
             Status(std::move(error));
         }
         return !failed;
@@ -363,21 +386,29 @@ struct UsbBluetoothHost::Impl {
     }
     ~Impl() { Shutdown(); }
     void Shutdown() { std::scoped_lock lock(shutdownMutex);stop=true;condition.notify_all();if(worker.joinable())worker.join(); }
-    void Wait(std::uint64_t epoch, bool retry) {
+    // retry = 0 sleeps until the host is enabled or woken up; otherwise the adapter is opened again after that long
+    void Wait(std::uint64_t epoch, std::chrono::milliseconds retry) {
         std::unique_lock lock(waitMutex);
-        if (retry) condition.wait_for(lock, std::chrono::seconds(3), [&] { return stop || !enabled || wake != epoch; });
+        if (retry.count()) condition.wait_for(lock, retry, [&] { return stop || !enabled || wake != epoch; });
         else condition.wait(lock, [&] { return stop || (enabled && wake != epoch); });
     }
     void Run() {
         SetThreadName("USB-Bluetooth");
+        unsigned failures = 0; // consecutive attempts that never got the adapter ready
         while (!stop) {
             const auto epoch = wake.load();
-            if (!enabled) { Wait(epoch, false); continue; }
+            if (!enabled) { failures = 0; Wait(epoch, std::chrono::milliseconds(0)); continue; }
             auto connection = std::make_unique<Connection>(state, trace);
             const bool opened = connection->Open();
+            const auto openedAt = Milliseconds();
             if (opened) {
                 while (!stop && enabled && connection->Step()) {}
             }
+            // Anything other than the user switching the host off: a USB transfer that failed, an HCI
+            // command the adapter did not answer, the dongle being re-enumerated by Windows...
+            const bool broken = !stop && enabled;
+            // a session that worked for a while, as opposed to one that falls over as soon as it starts
+            const bool worked = connection->wasReady && Milliseconds() - openedAt >= 10000;
             if (!connection->Close()) {
                 connection->Status("USB cancellation did not complete; restart this private Cemu before retrying");
                 // Retain outstanding callback storage instead of freeing it while Windows may still reference it.
@@ -388,7 +419,19 @@ struct UsbBluetoothHost::Impl {
             if (!enabled) {
                 std::scoped_lock lock(state->mutex); state->status = "Dedicated USB Bluetooth disabled";
             }
-            if (!stop) Wait(wake.load(), !opened && enabled);
+            if (stop) break;
+            if (!broken) { failures = 0; Wait(wake.load(), std::chrono::milliseconds(0)); continue; }
+            // Never stay closed after a failure: nothing but the Pair button used to reopen the adapter, so
+            // remotes that had been playing could not come back with A or red SYNC. A session that was
+            // working is reopened at once (the remotes lose their link and reconnect with any button, in
+            // the slot they had); an adapter that does not come up is retried more and more slowly.
+            failures = worked || !opened ? 0 : failures + 1;
+            const auto retry = std::chrono::milliseconds(worked ? 500 : failures < 10 ? 3000 : 30000);
+            if (opened) {
+                trace.Line("USB transport lost; adapter restart scheduled in " + std::to_string(retry.count()) + " ms");
+                cemuLog_log(LogType::Force, "USB Bluetooth: restarting the adapter in {} ms; press any button on the Wii Remotes to reconnect them", retry.count());
+            }
+            Wait(wake.load(), retry);
         }
     }
 };

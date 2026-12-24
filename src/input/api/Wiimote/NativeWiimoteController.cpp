@@ -61,9 +61,11 @@ bool NativeWiimoteController::is_connected()
 
 void NativeWiimoteController::set_player_index(size_t player_index)
 {
-	if (m_player_index == player_index) return;
-	m_player_index = player_index;
-	m_provider->set_led(m_index, m_player_index);
+	// The first call always reaches the provider, even for player 1 (index 0, the initial value):
+	// the provider has to know the LED of this remote to put it back after a reconnection.
+	const bool first = !m_led_assigned.exchange(true);
+	if (m_player_index.exchange(player_index) == player_index && !first) return;
+	m_provider->set_led(m_index, player_index);
 }
 
 NativeWiimoteController::Extension NativeWiimoteController::get_extension() const

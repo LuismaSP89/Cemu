@@ -160,3 +160,32 @@ en CemuX depende de cambios en `LatteTextureVk.cpp` que no se han portado.
 
 Al sincronizar con upstream, los conflictos probables están en `IMLRegisterAllocator.cpp` y
 `coreinit_Thread.cpp`. Si upstream arregla alguno por su cuenta, quedarse con la versión de upstream.
+
+## Recuperación tras un fallo del adaptador USB y LEDs al reconectar (24-dic-2026)
+
+Visto en una partida larga de Mario Party 10 con dos Wii Remote: a los 11 minutos el log dice
+`USB Bluetooth: Dedicated Bluetooth USB transport failed or disconnected`, los mandos dejan de
+responder y ni A ni el SYNC rojo los traen de vuelta hasta pulsar "Pair Wii Remote (SYNC)" en Input
+settings; después funcionan, pero con los cuatro LEDs parpadeando el resto de la partida.
+
+- **El adaptador se reabre solo** (`UsbBluetoothHost.cpp`, `Impl::Run`): tras un fallo con el adaptador
+  ya abierto el hilo se quedaba dormido hasta que algo lo despertase, y lo único que lo despierta es
+  ese botón. Ahora se reabre a los 0,5 s si la sesión llevaba un rato funcionando, cada 3 s si no
+  llega a arrancar y cada 30 s tras diez intentos seguidos fallidos.
+- **Colgar antes de reiniciar** (`Session::Start`): el adaptador sigue manteniendo los enlaces aunque
+  Cemu haya dejado de leerlos, así que el mando parece conectado (LED fijo) y no llama al pulsar
+  botones. Con un reset a secas tardaría unos 20 s en darse cuenta (link supervision timeout). Al
+  reabrir se manda primero un `Disconnect` por cada enlace que quedó a medias y el reset va después
+  (al recibir los `Disconnection Complete`, o a los 750 ms). El mando se apaga al momento y vuelve con
+  cualquier botón, en el número que tenía (`m_seats` sobrevive al reinicio).
+- **Motivo del fallo en el log**: `transport failed (ACL output timed out)`, `(HCI event input I/O
+  error)`, `(adapter unplugged)`... Antes no se sabía qué transferencia había fallado. La causa de
+  aquel fallo concreto sigue sin conocerse; si se repite, esa línea lo dirá.
+- **Lecturas vacías**: una transferencia de entrada completada con 0 bytes no se volvía a lanzar y
+  ese endpoint dejaba de leerse sin dar error.
+- **LEDs** (`WiimoteControllerProvider`, `NativeWiimoteController`): el LED solo se mandaba cuando
+  cambiaba el número de jugador, y un mando que se cae y vuelve conserva el suyo, así que nadie se lo
+  repetía. El proveedor recuerda ahora el LED pedido para cada hueco (`m_leds`), lo reenvía en el
+  primer informe válido tras conectar y lo compara con el que el propio mando declara en cada informe
+  de estado (nibble alto de los flags, uno por segundo); si no coincide lo reenvía, con un máximo de
+  cinco intentos seguidos por si algún clon informa mal. Vale también para mandos por DolphinBar/HID.

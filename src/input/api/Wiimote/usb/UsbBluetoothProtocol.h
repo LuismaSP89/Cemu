@@ -69,6 +69,12 @@ public:
     static constexpr size_t MaxRemotes = 4; // remotes connected at the same time (controller slots)
     static constexpr size_t MaxBonds = 8;   // remotes remembered in the bond file
     void Start(std::uint64_t now) {
+        // Links left over from a transport that broke down: the adapter may still be holding them, and a
+        // remote on such a link looks connected (LEDs lit) while nothing reads it. A bare reset would only
+        // drop them once the link supervision timeout runs out (about 20 s), so hang up properly first:
+        // the remotes switch off at once and any button brings them back.
+        std::vector<std::uint16_t> stale;
+        for (const auto& r : m_remotes) if (r.handle != 0xffff) stale.push_back(r.handle);
         m_now = now; m_ready = false; m_error.clear(); m_commands.clear(); m_acl.clear();
         m_pending = 0; m_credits = 1; m_inquiry = false; m_nextInquiry = now;
         m_inquiryCancel = false; m_closing = false; m_audioUntil = m_syncUntil = 0;
@@ -78,12 +84,17 @@ public:
         m_inquiryResults=m_nameAccepted=m_nameRejected=m_capacityRejected=0;
         m_lastSeenClass=m_lastNamedClass=m_lastNameModel=0; m_rejectedNameList.clear();
         m_aclLimit = 0; m_aclMtu = 0; m_inflight = 0;
-        Command(0x0c03, {}); m_status = "Initializing dedicated USB Bluetooth";
+        m_staleLinks = unsigned(stale.size()); m_resetAt = 0;
+        for (const auto handle : stale) { Bytes b; Put16(b, handle); b.push_back(0x13); Command(0x0406, b); }
+        if (stale.empty()) Command(0x0c03, {});
+        else m_resetAt = now + 750; // the hang-ups get this long to reach the remotes before the reset
+        m_status = "Initializing dedicated USB Bluetooth";
     }
     void Tick(std::uint64_t now) {
         m_now = now;
         if (m_pending && now >= m_deadline) Fail("Bluetooth HCI command timed out; no firmware was uploaded");
         if (m_closing || !m_error.empty()) return;
+        if (m_resetAt && now >= m_resetAt) Reset();
         std::erase_if(m_rejectedNames,[&](const auto& entry){return entry.second<=now;});
         for (auto& r : m_remotes) {
             if (r.handle == 0xffff && r.connecting && now - r.progress > 20000) r.connecting = false;
@@ -167,7 +178,10 @@ public:
     }
     bool AudioActive() const {return Ready() && m_now<m_audioUntil;}
     std::uint64_t LastAclDueUs() const {return m_lastAclDueUs;}
-    void TransportFailed() { Fail("Dedicated Bluetooth USB transport failed or disconnected"); }
+    void TransportFailed(std::string_view reason = {}) {
+        Fail(reason.empty() ? std::string("Dedicated Bluetooth USB transport failed or disconnected")
+                            : "Dedicated Bluetooth USB transport failed (" + std::string(reason) + ")");
+    }
 
     std::optional<Bytes> TakeCommand() {
         if (!m_error.empty() || m_pending || !m_credits || m_commands.empty()) return {};
@@ -283,6 +297,7 @@ private:
                 else if (p[3] == 0x14) m_status = "Wii Remote shut down for low resources; adapter remains ready";
                 else m_status = "Wii Remote disconnected; adapter ready for reconnection";
             }
+            else if (m_resetAt && m_staleLinks && !--m_staleLinks) Reset(); // every leftover link is down
             return;
         }
         if (event == 0x13) {
@@ -368,6 +383,8 @@ private:
     unsigned m_inflight{}, m_malformed{}, m_bondRevision{}, m_audioQueued{}, m_audioRejected{};
     unsigned m_inquiryResults{},m_nameAccepted{},m_nameRejected{},m_capacityRejected{};
     unsigned m_lastSeenClass{},m_lastNamedClass{},m_lastNameModel{};
+    unsigned m_staleLinks{};     // leftover links still being hung up before the adapter is reset
+    std::uint64_t m_resetAt{};   // when to reset regardless; 0 once the reset has been queued
     std::string m_rejectedNameList;
     bool m_ready = false, m_inquiry = false, m_inquiryCancel=false, m_closing=false;
     Address m_local{};
@@ -387,6 +404,7 @@ private:
         b.insert(b.end(), data.begin(), data.end()); m_commands.push_back(std::move(b));
     }
     void Command(std::uint16_t op, std::initializer_list<std::uint8_t> data) { Command(op, std::span(data)); }
+    void Reset() { m_resetAt = 0; m_staleLinks = 0; Command(0x0c03, {}); }
     void CancelInquiry() {
         if(m_inquiry && !m_inquiryCancel) {Command(0x0402,{});m_inquiryCancel=true;}
     }

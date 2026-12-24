@@ -50,6 +50,9 @@ stack (hidapi), but the passthrough avoids the usual problems of that stack.
 7. When a game says "press HOME to add a Wii Remote" (Mario Party 10, for example), press HOME on that
    Wii Remote: Cemu does not emulate the HOME menu, so the press is turned into a disconnect/reconnect
    event, which is what the game waits for.
+8. If the adapter stops answering in the middle of a session (the log shows `USB Bluetooth: ...
+   transport failed (reason)`), Cemu hangs up the remotes and reopens the adapter by itself: press any
+   button on each Wii Remote and it comes back as the same player, with its LED.
 
 For the speaker through a DolphinBar/HID or the USB adapter, enable "Speaker compatibility (3 kHz)" in
 the Wii Remote settings before starting the game (lower audio quality on the remote).

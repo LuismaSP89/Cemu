@@ -387,6 +387,45 @@ void WiimoteControllerProvider::set_led(size_t index, size_t player_index)
 	mask |= 1 << (4 + (player_index % 4));
 	if (player_index >= 4)
 		mask |= 1 << (4 + ((player_index - 3) % 4));
+	{
+		std::scoped_lock lock(m_led_mutex);
+		auto& led = m_leds[index];
+		led.mask = mask;
+		led.resends = 0;
+	}
+	send_packet(index, {kLED, mask});
+}
+
+// Sends the LED of a slot again. `reported` is the LED nibble of a status report: nothing is sent when
+// the remote already shows the right LED. Without it (a remote that has just connected) the LED is
+// always sent.
+void WiimoteControllerProvider::restore_led(size_t index, std::optional<uint8> reported)
+{
+	constexpr uint8 kResendLimit = 5; // remotes that misreport their LEDs must not be written to forever
+	uint8 mask;
+	{
+		std::scoped_lock lock(m_led_mutex);
+		const auto it = m_leds.find(index);
+		if (it == m_leds.end())
+			return; // no emulated controller has claimed this slot
+		auto& led = it->second;
+		const auto now = std::chrono::steady_clock::now();
+		if (reported)
+		{
+			if (*reported == led.mask)
+			{
+				led.resends = 0;
+				return;
+			}
+			if (led.resends >= kResendLimit || now - led.last_resend < std::chrono::seconds(1))
+				return;
+			++led.resends;
+		}
+		else
+			led.resends = 0;
+		led.last_resend = now;
+		mask = led.mask;
+	}
 	send_packet(index, {kLED, mask});
 }
 
@@ -522,7 +561,11 @@ void WiimoteControllerProvider::reader_thread()
 			WiimoteState new_state = wiimote.state;
 			read_lock.unlock();
 			if (new_state.last_report == WiimoteLifecycle::Clock::time_point{})
+			{
 				cemuLog_log(LogType::InputAPI, "Wiimote[{}] connected: valid input report", index);
+				// a remote that drops and comes back keeps its slot, so nobody tells it its LED again
+				restore_led(index, std::nullopt);
+			}
 			new_state.last_report = now;
 
 			bool update_report = false;
@@ -564,6 +607,8 @@ void WiimoteControllerProvider::reader_thread()
 					data += 2;
 					const auto previous_flags = new_state.flags;
 					new_state.flags = *data;
+					// the upper nibble is what the LEDs show: all off while they blink waiting for a player number
+					restore_led(index, static_cast<uint8>(new_state.flags & 0xF0));
 					++data;
 					data += 2; // skip zeroes
 					new_state.battery_level = *data;

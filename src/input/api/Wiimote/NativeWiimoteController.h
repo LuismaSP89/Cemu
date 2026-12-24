@@ -83,6 +83,7 @@ private:
 	std::atomic<uint8> m_speaker_volume{64};
 	std::atomic_bool m_speaker_compatibility{false};
 	std::atomic<size_t> m_player_index{0};
+	std::atomic_bool m_led_assigned{false};
 	uint32 m_packet_delay = WiimoteControllerProvider::kDefaultPacketDelay;
 };
 
