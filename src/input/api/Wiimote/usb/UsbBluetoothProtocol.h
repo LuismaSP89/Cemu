@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace UsbBluetooth {
@@ -57,6 +58,14 @@ struct Remote {
     unsigned classOfDevice{};
     int seat = -1;            // controller slot (0..3) held while the remote is connected, -1 otherwise
     std::uint64_t lastUsed{}; // higher = connected more recently; orders the bond file and picks the bond to drop
+    std::uint8_t mode{};        // link mode from the last Mode Change event: 0 active, 2 sniff
+    std::uint16_t sniffSlots{}; // sniff interval in 0.625 ms slots while mode == 2
+    unsigned sniffTries{};      // sniff requests sent on this link
+    std::uint64_t sniffAt{};    // earliest time of the next sniff request
+    // Input reports: in the running second, in the last full one, and since the last log line the
+    // lowest second (kept apart for seconds in which the adapter was also searching), sum and count.
+    unsigned reportCount{}, rate{}, rateSkip = 3;
+    unsigned rateMinQuiet = ~0u, rateMinScan = ~0u, rateSum{}, rateSeconds{};
     bool Ready() const { return handle != 0xffff && authenticated && control.Ready() && interrupt.Ready(); }
 };
 struct Bond { Address address{}; std::string name; std::array<std::uint8_t,16> key{}; };
@@ -85,6 +94,7 @@ public:
         m_lastSeenClass=m_lastNamedClass=m_lastNameModel=0; m_rejectedNameList.clear();
         m_aclLimit = 0; m_aclMtu = 0; m_inflight = 0;
         m_staleLinks = unsigned(stale.size()); m_resetAt = 0;
+        m_rateAt = 0; m_scanSeen = false; m_searches = 0; m_notes.clear(); ++m_linkRevision;
         for (const auto handle : stale) { Bytes b; Put16(b, handle); b.push_back(0x13); Command(0x0406, b); }
         if (stale.empty()) Command(0x0c03, {});
         else m_resetAt = now + 750; // the hang-ups get this long to reach the remotes before the reset
@@ -101,6 +111,10 @@ public:
             if (r.handle != 0xffff && !r.Ready() && now - r.progress > 15000) Disconnect(r);
         }
         RefreshSeats();
+        for (auto& r : m_remotes)
+            if (r.Ready() && r.mode != 2 && r.sniffTries < 3 && now >= r.sniffAt) RequestSniff(r);
+        if (m_inquiry) m_scanSeen = true;
+        UpdateRates(now);
         const auto connected = std::count_if(m_remotes.begin(), m_remotes.end(), [](const auto& r) { return r.Ready(); });
         const bool connecting=std::any_of(m_remotes.begin(),m_remotes.end(),[](const auto& r){return r.connecting || (r.handle!=0xffff && !r.Ready());});
         // New red-SYNC remotes must be discoverable even with saved players.
@@ -111,9 +125,38 @@ public:
             // Background inquiries stay short so connected remotes keep their bandwidth. During an explicit
             // pairing window they last 5.12 s: third-party remotes often miss a 1.28 s scan.
             Command(0x0401, {0x33, 0x8b, 0x9e, static_cast<std::uint8_t>(now < m_syncUntil ? 4 : 1), 0});
-            m_inquiry = true; m_nextInquiry = now + 5000;
+            m_inquiry = true; m_nextInquiry = now + 5000; m_scanSeen = true; ++m_searches;
         }
     }
+    // Changes whenever LinkSummary() would read differently (about once a second while remotes play).
+    unsigned LinkRevision() const { return m_linkRevision; }
+    // One line for the input settings window: report rate and link mode of every connected remote.
+    std::string LinkSummary() const {
+        std::string text;
+        for (size_t seat = 0; seat < MaxRemotes; ++seat)
+            for (const auto& r : m_remotes) if (r.Ready() && r.seat == int(seat)) {
+                text += (text.empty() ? "Input reports per second: controller " : ", controller ") + std::to_string(seat + 1) +
+                    ": " + (r.rateSkip ? std::string("...") : std::to_string(r.rate)) + " (" + ModeName(r) + ")";
+            }
+        return text;
+    }
+    // One line for the log covering the time since the previous call, empty while no remote has played.
+    std::string TakeLinkLog() {
+        std::string text;
+        for (size_t seat = 0; seat < MaxRemotes; ++seat)
+            for (auto& r : m_remotes) if (r.Ready() && r.seat == int(seat) && r.rateSeconds) {
+                text += (text.empty() ? "controller " : "; controller ") + std::to_string(seat + 1) + " " + ModeName(r) +
+                    " avg " + std::to_string(r.rateSum / r.rateSeconds) + "/s";
+                if (r.rateMinQuiet != ~0u) text += " min " + std::to_string(r.rateMinQuiet);
+                if (r.rateMinScan != ~0u) text += " min-while-searching " + std::to_string(r.rateMinScan);
+                r.rateMinQuiet = r.rateMinScan = ~0u; r.rateSum = r.rateSeconds = 0;
+            }
+        if (!text.empty()) text += "; searches=" + std::to_string(m_searches);
+        m_searches = 0;
+        return text;
+    }
+    // Link mode changes and refused requests since the previous call, for the log.
+    std::vector<std::string> TakeNotes() { return std::exchange(m_notes, {}); }
     void RequestSync() { m_nextInquiry = m_now; m_syncUntil = m_now + 30000; }
     bool SyncActive() const { return m_now < m_syncUntil; }
     bool Ready() const { return m_ready && !m_closing && m_error.empty(); }
@@ -187,6 +230,7 @@ public:
         if (!m_error.empty() || m_pending || !m_credits || m_commands.empty()) return {};
         auto b = std::move(m_commands.front()); m_commands.pop_front();
         m_pending = Read16(b, 0); --m_credits; m_deadline = m_now + 2000;
+        if ((m_pending == 0x080d || m_pending == 0x0803) && b.size() >= 5) m_linkCommandHandle = Read16(b, 3) & 0xfff;
         return b;
     }
     std::optional<Bytes> TakeAcl(std::uint64_t nowUs=0) {
@@ -240,6 +284,9 @@ private:
             m_pending = 0;
             if (p[3]) {
                 if (op == 0x0402) { m_inquiry = false; m_inquiryCancel=false; return; }
+                // the link policy of a remote that has just gone, or an adapter without sniff support:
+                // the link simply stays in active mode
+                if (op == 0x080d) { SniffRefused(p[3]); return; }
                 Fail("Bluetooth controller rejected an HCI command; firmware compatibility is unverified"); return;
             }
             Initialized(op, p.subspan(3)); return;
@@ -251,6 +298,7 @@ private:
             m_pending = 0;
             if (p[0]) {
                 if (op == 0x0401) { m_inquiry = false; m_nextInquiry = m_now + 3000; }
+                else if (op == 0x0803) SniffRefused(p[0]); // stays in active mode; Tick asks again a couple of times
                 else if (op == 0x0405 || op == 0x0419 || op == 0x0409 || op == 0x040a || op == 0x0406 || op == 0x0411 ||
                          op == 0x040b || op == 0x040c || op == 0x040d) {
                     // a link command can fail when the remote already gave up (e.g. it paged us during
@@ -330,6 +378,15 @@ private:
             if (ByAddress(a) && (p[22]==0 || p[22]==4 || p[22]==5 || p[22]==6)) { std::array<std::uint8_t, 16> key{}; std::copy_n(p.begin() + 6, 16, key.begin()); m_keys[a] = key; ++m_bondRevision; }
             return;
         }
+        if (event == 0x14) {
+            if (p.size() != 6) { ++m_malformed; return; }
+            if (auto* r = ByHandle(Read16(p, 1) & 0xfff)) {
+                if (p[0]) { Note(*r, "could not change link mode (HCI status " + std::to_string(p[0]) + ")"); return; }
+                r->mode = p[3]; r->sniffSlots = Read16(p, 4); ++m_linkRevision;
+                Note(*r, "link is now in " + ModeName(*r) + " mode");
+            }
+            return;
+        }
         if (event == 0x06) {
             if (p.size() != 3) { ++m_malformed; return; }
             if (auto* r = ByHandle(Read16(p, 1))) {
@@ -374,6 +431,7 @@ private:
         else if (r->Ready() && cid == r->interrupt.local && payload.size() >= 2 && payload.size() <= 23 && payload[0] == 0xa1) {
             if (r->reports.size() >= 128) r->reports.pop_front();
             r->reports.emplace_back(payload.begin() + 1, payload.end());
+            ++r->reportCount;
         }
     }
 
@@ -383,6 +441,11 @@ private:
     unsigned m_inflight{}, m_malformed{}, m_bondRevision{}, m_audioQueued{}, m_audioRejected{};
     unsigned m_inquiryResults{},m_nameAccepted{},m_nameRejected{},m_capacityRejected{};
     unsigned m_lastSeenClass{},m_lastNamedClass{},m_lastNameModel{};
+    unsigned m_linkRevision{}, m_searches{};
+    std::uint16_t m_linkCommandHandle = 0xffff; // link the link policy / sniff command in flight is about
+    std::uint64_t m_rateAt{};    // end of the running one-second report count; 0 before the first one
+    bool m_scanSeen = false;     // an inquiry was running at some point of that second
+    std::vector<std::string> m_notes;
     unsigned m_staleLinks{};     // leftover links still being hung up before the adapter is reset
     std::uint64_t m_resetAt{};   // when to reset regardless; 0 once the reset has been queued
     std::string m_rejectedNameList;
@@ -479,10 +542,54 @@ private:
         r.authenticated=false;r.authenticating=false;
         r.incoming=false;
         r.assembly.clear(); r.reports.clear(); r.outstanding = 0;
+        r.mode = 0; r.sniffSlots = 0; r.sniffTries = 0; r.sniffAt = 0;
+        r.reportCount = r.rate = 0; r.rateSkip = 3;
+        r.rateMinQuiet = r.rateMinScan = ~0u; r.rateSum = r.rateSeconds = 0;
     }
     void Purge(Remote& r) {
         m_inflight -= std::min(m_inflight, r.outstanding);
         std::erase_if(m_acl, [&](const auto& b) { return (Read16(b.data, 0) & 0xfff) == r.handle; });
+    }
+    static std::string ModeName(const Remote& r) {
+        if (r.mode != 2) return r.mode == 0 ? "active" : r.mode == 1 ? "hold" : "park";
+        const unsigned tenths = r.sniffSlots * 625u / 100u; // slots of 0.625 ms, shown in ms with one decimal
+        return "sniff " + std::to_string(tenths / 10) + (tenths % 10 ? "." + std::to_string(tenths % 10) : "") + " ms";
+    }
+    void Note(const Remote& r, const std::string& text) {
+        if (m_notes.size() < 32) m_notes.push_back("controller " + (r.seat >= 0 ? std::to_string(r.seat + 1) : std::string("?")) + " " + text);
+    }
+    void SniffRefused(std::uint8_t status) {
+        if (auto* r = ByHandle(m_linkCommandHandle)) Note(*r, "sniff mode request refused (HCI status " + std::to_string(status) + "); link stays in " + ModeName(*r) + " mode");
+        m_linkCommandHandle = 0xffff;
+    }
+    // What a Wii does as soon as a remote connects: allow sniff mode on the link, then enter it with a
+    // 5 ms interval. The remote then gets a slot of its own every 5 ms and sends 200 input reports per
+    // second instead of the 100 of a link left in active mode.
+    void RequestSniff(Remote& r) {
+        ++r.sniffTries; r.sniffAt = m_now + 2000;
+        Bytes policy; Put16(policy, r.handle); Put16(policy, 0x0005); // role switch + sniff allowed
+        Command(0x080d, policy);
+        Bytes sniff; Put16(sniff, r.handle);
+        Put16(sniff, 8); Put16(sniff, 8); // longest and shortest interval, in 0.625 ms slots
+        Put16(sniff, 1); Put16(sniff, 0); // attempt, timeout
+        Command(0x0803, sniff);
+    }
+    // Once a second: how many input reports each remote delivered. The first seconds of a link are
+    // left out (the remote is still being set up and not reporting continuously yet).
+    void UpdateRates(std::uint64_t now) {
+        if (!m_rateAt) { m_rateAt = now + 1000; for (auto& r : m_remotes) r.reportCount = 0; return; }
+        if (now < m_rateAt) return;
+        const auto elapsed = now - (m_rateAt - 1000); // a little over 1000 when the tick came late
+        const bool scan = std::exchange(m_scanSeen, false);
+        m_rateAt = now + 1000; ++m_linkRevision;
+        for (auto& r : m_remotes) {
+            const auto count = std::exchange(r.reportCount, 0u);
+            if (!r.Ready()) continue;
+            if (r.rateSkip) { --r.rateSkip; continue; }
+            r.rate = unsigned(std::uint64_t(count) * 1000 / elapsed);
+            auto& lowest = scan ? r.rateMinScan : r.rateMinQuiet;
+            lowest = std::min(lowest, r.rate); r.rateSum += r.rate; ++r.rateSeconds;
+        }
     }
     void Disconnect(Remote& r) {
         if (r.handle == 0xffff) return;
@@ -503,7 +610,7 @@ private:
             if (p.size() != 7) { Fail("Invalid HCI address response"); return; }
             m_local = ReadAddress(p, 1);
             std::uint64_t mask = 0;
-            for (unsigned e : {1,2,3,4,5,6,7,8,14,15,16,18,19,22,23,24,34,47}) mask |= std::uint64_t{1} << (e - 1);
+            for (unsigned e : {1,2,3,4,5,6,7,8,14,15,16,18,19,20,22,23,24,34,47}) mask |= std::uint64_t{1} << (e - 1);
             Bytes b; for (unsigned i = 0; i < 8; ++i) b.push_back(static_cast<std::uint8_t>(mask >> (i * 8)));
             Command(0x0c01, b);
         } else if (op == 0x0c01) Command(0x0c20, {0});

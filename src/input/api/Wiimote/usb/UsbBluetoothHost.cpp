@@ -49,6 +49,7 @@ struct Shared {
     std::string adapterId;
     std::map<Address,PcmSpeaker> speakers;
     std::string status = "Dedicated USB Bluetooth disabled";
+    std::string link; // report rate and link mode of the connected remotes, shown under the status
 };
 
 class UsbRemote final : public WiimoteDevice {
@@ -107,6 +108,8 @@ struct Connection {
     OutputTiming timing;
     WiimoteOutputWait outputWait;
     std::uint64_t nextTiming=0;
+    std::uint64_t nextLinkLog=0;
+    unsigned linkRevision=0;
     const std::filesystem::path legacyBondPath=ActiveSettings::GetConfigPath("controllerProfiles/usb-bluetooth-bonds.bin");
     std::filesystem::path bondPath;
 
@@ -276,10 +279,20 @@ struct Connection {
         Address host{};
         bool timedAudio=false;
         std::uint64_t aclDueUs{};
-        std::string status,timingLine,discoveryLine;
+        std::string status,timingLine,discoveryLine,linkLog;
+        std::vector<std::string> notes;
         {
             std::scoped_lock lock(state->mutex);
             state->session.Tick(Milliseconds());
+            if (linkRevision != state->session.LinkRevision()) {
+                linkRevision = state->session.LinkRevision();
+                state->link = state->session.LinkSummary();
+            }
+            notes = state->session.TakeNotes();
+            if (Milliseconds() >= nextLinkLog) {
+                nextLinkLog = Milliseconds() + 30000;
+                linkLog = state->session.TakeLinkLog();
+            }
             if(state->online && state->pcm && state->session.Ready()) {
                 for(auto& [address,speaker]:state->speakers) if(speaker.Buffered()) {
                     auto next=speaker;
@@ -307,6 +320,8 @@ struct Connection {
             }
         }
         if(!timingLine.empty()) trace.Line(timingLine);
+        for (const auto& note : notes) { trace.Line("link: " + note); cemuLog_log(LogType::Force, "USB Bluetooth link: {}", note); }
+        if (!linkLog.empty()) { trace.Line("link: " + linkLog); cemuLog_log(LogType::Force, "USB Bluetooth link, last 30 s: {}", linkLog); }
         if(!discoveryLine.empty()) trace.Line(discoveryLine);
         if(newBonds) trace.Line(SaveBonds(bondPath,host,*newBonds)?"Authenticated USB bonds saved with Windows user encryption; remotes="+std::to_string(newBonds->size()):"USB bond save failed; current session remains usable");
         Status(std::move(status));
@@ -342,7 +357,7 @@ struct Connection {
     bool Close() {
         {std::scoped_lock lock(state->mutex);trace.Line(timing.Summary(state->session.AudioQueued(),state->session.AudioRejected(),state->session.InflightAcl(),state->session.AclLimit()));}
         trace.Line("USB transport closing; input marked offline");
-        { std::scoped_lock lock(state->mutex); state->online = false; }
+        { std::scoped_lock lock(state->mutex); state->online = false; state->link.clear(); }
         if(running && !failed) {
             { std::scoped_lock lock(state->mutex);state->session.BeginShutdown(); }
             const auto deadline=Milliseconds()+750;
@@ -454,7 +469,11 @@ void UsbBluetoothHost::RequestSync() {
     { std::scoped_lock lock(m_impl->state->mutex); m_impl->state->session.RequestSync(); }
     ++m_impl->wake; m_impl->condition.notify_all();
 }
-std::string UsbBluetoothHost::Status() const { std::scoped_lock lock(m_impl->state->mutex); return m_impl->state->status; }
+std::string UsbBluetoothHost::Status() const {
+    std::scoped_lock lock(m_impl->state->mutex);
+    const auto& state = *m_impl->state;
+    return state.link.empty() ? state.status : state.status + "\n" + state.link;
+}
 std::vector<WiimoteDevicePtr> UsbBluetoothHost::Devices() {
     std::vector<WiimoteDevicePtr> out;
     std::scoped_lock lock(m_impl->state->mutex);
