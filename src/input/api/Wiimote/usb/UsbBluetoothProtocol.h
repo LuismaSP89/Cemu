@@ -65,7 +65,6 @@ struct Remote {
     // Input reports: in the running second, in the last full one, and since the last log line the
     // lowest second (kept apart for seconds in which the adapter was also searching), sum and count.
     unsigned reportCount{}, rate{}, rateSkip = 3;
-    unsigned rateMinQuiet = ~0u, rateMinScan = ~0u, rateSum{}, rateSeconds{};
     bool Ready() const { return handle != 0xffff && authenticated && control.Ready() && interrupt.Ready(); }
 };
 struct Bond { Address address{}; std::string name; std::array<std::uint8_t,16> key{}; };
@@ -94,7 +93,7 @@ public:
         m_lastSeenClass=m_lastNamedClass=m_lastNameModel=0; m_rejectedNameList.clear();
         m_aclLimit = 0; m_aclMtu = 0; m_inflight = 0;
         m_staleLinks = unsigned(stale.size()); m_resetAt = 0;
-        m_rateAt = 0; m_scanSeen = false; m_searches = 0; m_notes.clear(); ++m_linkRevision;
+        m_rateAt = 0; m_notes.clear(); ++m_linkRevision;
         for (const auto handle : stale) { Bytes b; Put16(b, handle); b.push_back(0x13); Command(0x0406, b); }
         if (stale.empty()) Command(0x0c03, {});
         else m_resetAt = now + 750; // the hang-ups get this long to reach the remotes before the reset
@@ -113,7 +112,6 @@ public:
         RefreshSeats();
         for (auto& r : m_remotes)
             if (r.Ready() && r.mode != 2 && r.sniffTries < 3 && now >= r.sniffAt) RequestSniff(r);
-        if (m_inquiry) m_scanSeen = true;
         UpdateRates(now);
         const auto connected = std::count_if(m_remotes.begin(), m_remotes.end(), [](const auto& r) { return r.Ready(); });
         const bool connecting=std::any_of(m_remotes.begin(),m_remotes.end(),[](const auto& r){return r.connecting || (r.handle!=0xffff && !r.Ready());});
@@ -125,7 +123,7 @@ public:
             // Background inquiries stay short so connected remotes keep their bandwidth. During an explicit
             // pairing window they last 5.12 s: third-party remotes often miss a 1.28 s scan.
             Command(0x0401, {0x33, 0x8b, 0x9e, static_cast<std::uint8_t>(now < m_syncUntil ? 4 : 1), 0});
-            m_inquiry = true; m_nextInquiry = now + 5000; m_scanSeen = true; ++m_searches;
+            m_inquiry = true; m_nextInquiry = now + 5000;
         }
     }
     // Changes whenever LinkSummary() would read differently (about once a second while remotes play).
@@ -138,21 +136,6 @@ public:
                 text += (text.empty() ? "Input reports per second: controller " : ", controller ") + std::to_string(seat + 1) +
                     ": " + (r.rateSkip ? std::string("...") : std::to_string(r.rate)) + " (" + ModeName(r) + ")";
             }
-        return text;
-    }
-    // One line for the log covering the time since the previous call, empty while no remote has played.
-    std::string TakeLinkLog() {
-        std::string text;
-        for (size_t seat = 0; seat < MaxRemotes; ++seat)
-            for (auto& r : m_remotes) if (r.Ready() && r.seat == int(seat) && r.rateSeconds) {
-                text += (text.empty() ? "controller " : "; controller ") + std::to_string(seat + 1) + " " + ModeName(r) +
-                    " avg " + std::to_string(r.rateSum / r.rateSeconds) + "/s";
-                if (r.rateMinQuiet != ~0u) text += " min " + std::to_string(r.rateMinQuiet);
-                if (r.rateMinScan != ~0u) text += " min-while-searching " + std::to_string(r.rateMinScan);
-                r.rateMinQuiet = r.rateMinScan = ~0u; r.rateSum = r.rateSeconds = 0;
-            }
-        if (!text.empty()) text += "; searches=" + std::to_string(m_searches);
-        m_searches = 0;
         return text;
     }
     // Link mode changes and refused requests since the previous call, for the log.
@@ -441,10 +424,9 @@ private:
     unsigned m_inflight{}, m_malformed{}, m_bondRevision{}, m_audioQueued{}, m_audioRejected{};
     unsigned m_inquiryResults{},m_nameAccepted{},m_nameRejected{},m_capacityRejected{};
     unsigned m_lastSeenClass{},m_lastNamedClass{},m_lastNameModel{};
-    unsigned m_linkRevision{}, m_searches{};
+    unsigned m_linkRevision{};
     std::uint16_t m_linkCommandHandle = 0xffff; // link the link policy / sniff command in flight is about
     std::uint64_t m_rateAt{};    // end of the running one-second report count; 0 before the first one
-    bool m_scanSeen = false;     // an inquiry was running at some point of that second
     std::vector<std::string> m_notes;
     unsigned m_staleLinks{};     // leftover links still being hung up before the adapter is reset
     std::uint64_t m_resetAt{};   // when to reset regardless; 0 once the reset has been queued
@@ -544,7 +526,6 @@ private:
         r.assembly.clear(); r.reports.clear(); r.outstanding = 0;
         r.mode = 0; r.sniffSlots = 0; r.sniffTries = 0; r.sniffAt = 0;
         r.reportCount = r.rate = 0; r.rateSkip = 3;
-        r.rateMinQuiet = r.rateMinScan = ~0u; r.rateSum = r.rateSeconds = 0;
     }
     void Purge(Remote& r) {
         m_inflight -= std::min(m_inflight, r.outstanding);
@@ -580,15 +561,12 @@ private:
         if (!m_rateAt) { m_rateAt = now + 1000; for (auto& r : m_remotes) r.reportCount = 0; return; }
         if (now < m_rateAt) return;
         const auto elapsed = now - (m_rateAt - 1000); // a little over 1000 when the tick came late
-        const bool scan = std::exchange(m_scanSeen, false);
         m_rateAt = now + 1000; ++m_linkRevision;
         for (auto& r : m_remotes) {
             const auto count = std::exchange(r.reportCount, 0u);
             if (!r.Ready()) continue;
             if (r.rateSkip) { --r.rateSkip; continue; }
             r.rate = unsigned(std::uint64_t(count) * 1000 / elapsed);
-            auto& lowest = scan ? r.rateMinScan : r.rateMinQuiet;
-            lowest = std::min(lowest, r.rate); r.rateSum += r.rate; ++r.rateSeconds;
         }
     }
     void Disconnect(Remote& r) {

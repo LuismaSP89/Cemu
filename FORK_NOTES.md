@@ -189,3 +189,29 @@ settings; después funcionan, pero con los cuatro LEDs parpadeando el resto de l
   primer informe válido tras conectar y lo compara con el que el propio mando declara en cada informe
   de estado (nibble alto de los flags, uno por segundo); si no coincide lo reenvía, con un máximo de
   cinco intentos seguidos por si algún clon informa mal. Vale también para mandos por DolphinBar/HID.
+
+## Wii Remote a 200 Hz y muestras de 5 ms en KPADRead (28-dic-2026)
+
+Dos cambios para que los Wii Remote por USB Bluetooth entreguen los datos al juego con la cadencia de
+la consola. Probados con cuatro mandos en Mario Party 10 con el módulo Bluetooth original de Wii
+(057e:0305).
+
+- **Modo sniff de 5 ms** (`UsbBluetoothProtocol.h`, `Session::RequestSniff`): al quedar listo un
+  enlace se manda `Write Link Policy Settings` (0x080d, cambio de rol + sniff) y `Sniff Mode`
+  (0x0803, intervalo 8 slots = 5 ms, attempt 1, timeout 0), los mismos valores que usa la Wii. El
+  mando pasa de unos 100 informes por segundo a unos 160-190 (no llega a 200; causa sin averiguar).
+  Si el mando o el adaptador lo rechazan se reintenta hasta tres veces y el enlace sigue en modo
+  activo, como antes. El evento `Mode Change` (0x14) se apunta en el log una vez por cambio.
+- **Informes por segundo en Input settings**: bajo el estado del adaptador aparece
+  `Input reports per second: controller 1: 185 (sniff 5 ms), ...`, actualizado cada segundo
+  (`Session::LinkSummary`, `UsbBluetoothHost::Status`).
+- **Muestras intermedias en `KPADRead`/`KPADReadEx`** (`padscore.cpp`, `KpadHistory`): la consola
+  muestrea cada 5 ms y entrega todas las muestras desde la lectura anterior, la más nueva primero;
+  Cemu devolvía una sola. El tick de 5 ms de padscore graba ahora una muestra de cada Wii Remote real
+  (`WPADController::KPADRead(..., history = true)`: botones mantenidos, sticks, movimiento y puntero,
+  sin tocar flancos, autorrepetición ni HOME) y la lectura las añade detrás de la suya, que se
+  construye exactamente igual que antes. Se descartan las grabadas a menos de 2,5 ms de cualquiera
+  de las dos lecturas, con lo que a 60 fps salen 3,33 muestras por lectura. Mario Party 10 pide hasta
+  16. Los mandos que no son Wii Remote reales y los juegos que piden una sola muestra no notan nada.
+
+Al sincronizar con upstream, el conflicto probable está en `_KPADRead` de `padscore.cpp`.

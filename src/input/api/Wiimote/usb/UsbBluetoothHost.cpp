@@ -108,7 +108,6 @@ struct Connection {
     OutputTiming timing;
     WiimoteOutputWait outputWait;
     std::uint64_t nextTiming=0;
-    std::uint64_t nextLinkLog=0;
     unsigned linkRevision=0;
     const std::filesystem::path legacyBondPath=ActiveSettings::GetConfigPath("controllerProfiles/usb-bluetooth-bonds.bin");
     std::filesystem::path bondPath;
@@ -279,7 +278,7 @@ struct Connection {
         Address host{};
         bool timedAudio=false;
         std::uint64_t aclDueUs{};
-        std::string status,timingLine,discoveryLine,linkLog;
+        std::string status,timingLine,discoveryLine;
         std::vector<std::string> notes;
         {
             std::scoped_lock lock(state->mutex);
@@ -289,10 +288,6 @@ struct Connection {
                 state->link = state->session.LinkSummary();
             }
             notes = state->session.TakeNotes();
-            if (Milliseconds() >= nextLinkLog) {
-                nextLinkLog = Milliseconds() + 30000;
-                linkLog = state->session.TakeLinkLog();
-            }
             if(state->online && state->pcm && state->session.Ready()) {
                 for(auto& [address,speaker]:state->speakers) if(speaker.Buffered()) {
                     auto next=speaker;
@@ -321,7 +316,6 @@ struct Connection {
         }
         if(!timingLine.empty()) trace.Line(timingLine);
         for (const auto& note : notes) { trace.Line("link: " + note); cemuLog_log(LogType::Force, "USB Bluetooth link: {}", note); }
-        if (!linkLog.empty()) { trace.Line("link: " + linkLog); cemuLog_log(LogType::Force, "USB Bluetooth link, last 30 s: {}", linkLog); }
         if(!discoveryLine.empty()) trace.Line(discoveryLine);
         if(newBonds) trace.Line(SaveBonds(bondPath,host,*newBonds)?"Authenticated USB bonds saved with Windows user encryption; remotes="+std::to_string(newBonds->size()):"USB bond save failed; current session remains usable");
         Status(std::move(status));

@@ -241,14 +241,8 @@ namespace padscore
 			return taken;
 		}
 	};
-	struct KpadQueueStats
-	{
-		uint32 reads = 0, samples = 0, max_length = 0;
-	};
-	std::mutex s_kpadHistoryMutex; // guards the three below: the tick and the reads run on different threads
+	std::mutex s_kpadHistoryMutex; // guards the history: the tick and the reads run on different threads
 	KpadHistory s_kpadHistory[InputManager::kMaxWPADControllers];
-	KpadQueueStats s_kpadQueueStats[InputManager::kMaxWPADControllers];
-	std::chrono::steady_clock::time_point s_kpadQueueStatsNext{};
 
 	static WPADDeviceType GetReportedDeviceType(uint32 channel, const std::shared_ptr<WPADController>& controller)
 	{
@@ -777,35 +771,12 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 	// and without it a read every 16.7 ms gets 3.3 samples on average, like a console sampling each 5 ms.
 	KPADStatus_t history[padscore::KpadHistory::kCapacity];
 	uint32 historyCount = 0;
-	std::string queueStats;
 	{
 		const uint64 margin = coreinit::EspressoTime::ConvertNsToTimerTicks(2500000);
-		const bool native = padscore::NativeRemote(channel) != nullptr;
 		std::scoped_lock lock(padscore::s_kpadHistoryMutex);
 		historyCount = padscore::s_kpadHistory[channel].Take(currentTime - timeDif + margin, currentTime - margin, history,
 			std::min<uint32>(length - 1, padscore::KpadHistory::kCapacity - 1));
-		if (native)
-		{
-			auto& stats = padscore::s_kpadQueueStats[channel];
-			++stats.reads;
-			stats.samples += 1 + historyCount;
-			stats.max_length = std::max(stats.max_length, length);
-		}
-		if (const auto now = std::chrono::steady_clock::now(); now >= padscore::s_kpadQueueStatsNext)
-		{
-			padscore::s_kpadQueueStatsNext = now + std::chrono::seconds(30);
-			for (uint32 i = 0; i < InputManager::kMaxWPADControllers; ++i)
-			{
-				auto& stats = padscore::s_kpadQueueStats[i];
-				if (stats.reads)
-					queueStats += fmt::format("{}channel {} reads={} asked-for<={} samples={} ({:.2f} per read)", queueStats.empty() ? "" : "; ",
-						i, stats.reads, stats.max_length, stats.samples, static_cast<double>(stats.samples) / stats.reads);
-				stats = {};
-			}
-		}
 	}
-	if (!queueStats.empty())
-		cemuLog_log(LogType::Force, "KPAD sample queue, last 30 s: {}", queueStats);
 	if (historyCount)
 	{
 		auto& data = padscore::g_padscore.controller_data[channel];
