@@ -319,10 +319,11 @@ void WPADController::WPADRead(WPADStatus_t* status)
 	status->err = WPAD_ERR_NONE;
 }
 
-void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat)
+void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat, bool history)
 {
 	std::optional<WiimoteKpadMotion::Sample> native_pose;
-	sync_data_format();
+	if (!history)
+		sync_data_format();
 	uint32be* hold, *release, *trigger;
 	switch (type())
 	{
@@ -352,22 +353,28 @@ void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat)
 		}
 	}
 
-	m_homebutton_down |= is_home_down();
-	
-	// button repeat
-	const auto now = std::chrono::steady_clock::now();
-	if (input::ButtonRepeatPulse<std::chrono::steady_clock>(*hold, m_last_holdvalue,
-		kWPADButtonRepeat, repeat.delay, repeat.pulse, now, m_last_hold_change, m_last_pulse))
-		*hold |= kWPADButtonRepeat;
+	if (!history)
+	{
+		m_homebutton_down |= is_home_down();
+
+		// button repeat
+		const auto now = std::chrono::steady_clock::now();
+		if (input::ButtonRepeatPulse<std::chrono::steady_clock>(*hold, m_last_holdvalue,
+			kWPADButtonRepeat, repeat.delay, repeat.pulse, now, m_last_hold_change, m_last_pulse))
+			*hold |= kWPADButtonRepeat;
+	}
 
 	// axis
 	const auto axis = get_axis();
 	const auto rotation = get_rotation();
-	*release = m_last_holdvalue & ~*hold;
-	//status.release = m_last_holdvalue & ~*hold;
-	*trigger = ~m_last_holdvalue & *hold;
-	//status.trig = ~m_last_holdvalue & *hold;
-	m_last_holdvalue = *hold;
+	if (!history)
+	{
+		*release = m_last_holdvalue & ~*hold;
+		//status.release = m_last_holdvalue & ~*hold;
+		*trigger = ~m_last_holdvalue & *hold;
+		//status.trig = ~m_last_holdvalue & *hold;
+		m_last_holdvalue = *hold;
+	}
 
 	if (is_mpls_attached())
 	{

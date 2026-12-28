@@ -16,7 +16,9 @@
 
 #include "YamahaAdpcm.h"
 #include "input/api/Wiimote/WiimoteSpeakerTrace.h"
+#include <array>
 #include <bit>
+#include <mutex>
 
 constinit COSStaticData s_padscoreStaticData;
 
@@ -198,6 +200,55 @@ namespace padscore
 
 		int max_controllers = kWPADMaxControllers; // max bt controllers?
 	} g_padscore;
+
+	// KPAD sample history. A console samples every remote each 5 ms and KPADRead hands over all the
+	// samples taken since the previous call, newest first. Here the newest sample is still built when
+	// the game asks, exactly as before; the 5 ms tick records the ones in between, and only for real
+	// Wii Remotes (they report at about that rate once their link is in sniff mode).
+	struct KpadHistory
+	{
+		static constexpr uint32 kCapacity = 16;
+		struct Entry
+		{
+			uint64 time;
+			KPADStatus_t status;
+		};
+		std::array<Entry, kCapacity> entries;
+		uint32 count = 0, next = 0;
+
+		void Push(uint64 time, const KPADStatus_t& status)
+		{
+			entries[next].time = time;
+			entries[next].status = status;
+			next = (next + 1) % kCapacity;
+			count = std::min(count + 1, kCapacity);
+		}
+		void Clear() { count = 0; next = 0; }
+		// Copies the samples recorded strictly between from and to, newest first, and empties the history.
+		uint32 Take(uint64 from, uint64 to, KPADStatus_t* out, uint32 limit)
+		{
+			uint32 taken = 0;
+			for (uint32 i = 0; i < count && taken < limit; ++i)
+			{
+				const auto& entry = entries[(next + kCapacity - 1 - i) % kCapacity];
+				if (entry.time >= to)
+					continue;
+				if (entry.time <= from)
+					break; // as is everything recorded before it
+				out[taken++] = entry.status;
+			}
+			Clear();
+			return taken;
+		}
+	};
+	struct KpadQueueStats
+	{
+		uint32 reads = 0, samples = 0, max_length = 0;
+	};
+	std::mutex s_kpadHistoryMutex; // guards the three below: the tick and the reads run on different threads
+	KpadHistory s_kpadHistory[InputManager::kMaxWPADControllers];
+	KpadQueueStats s_kpadQueueStats[InputManager::kMaxWPADControllers];
+	std::chrono::steady_clock::time_point s_kpadQueueStatsNext{};
 
 	static WPADDeviceType GetReportedDeviceType(uint32 channel, const std::shared_ptr<WPADController>& controller)
 	{
@@ -720,6 +771,66 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 	}
 	g_kpadLastRead[channel] = currentTime;
 
+	// Samples the 5 ms tick recorded since the previous read (see KpadHistory). They go after the sample
+	// built below, which stays what a read of a single sample has always returned. A recorded sample that
+	// lies within 2.5 ms of either read is left out: it would nearly repeat the sample built by that read,
+	// and without it a read every 16.7 ms gets 3.3 samples on average, like a console sampling each 5 ms.
+	KPADStatus_t history[padscore::KpadHistory::kCapacity];
+	uint32 historyCount = 0;
+	std::string queueStats;
+	{
+		const uint64 margin = coreinit::EspressoTime::ConvertNsToTimerTicks(2500000);
+		const bool native = padscore::NativeRemote(channel) != nullptr;
+		std::scoped_lock lock(padscore::s_kpadHistoryMutex);
+		historyCount = padscore::s_kpadHistory[channel].Take(currentTime - timeDif + margin, currentTime - margin, history,
+			std::min<uint32>(length - 1, padscore::KpadHistory::kCapacity - 1));
+		if (native)
+		{
+			auto& stats = padscore::s_kpadQueueStats[channel];
+			++stats.reads;
+			stats.samples += 1 + historyCount;
+			stats.max_length = std::max(stats.max_length, length);
+		}
+		if (const auto now = std::chrono::steady_clock::now(); now >= padscore::s_kpadQueueStatsNext)
+		{
+			padscore::s_kpadQueueStatsNext = now + std::chrono::seconds(30);
+			for (uint32 i = 0; i < InputManager::kMaxWPADControllers; ++i)
+			{
+				auto& stats = padscore::s_kpadQueueStats[i];
+				if (stats.reads)
+					queueStats += fmt::format("{}channel {} reads={} asked-for<={} samples={} ({:.2f} per read)", queueStats.empty() ? "" : "; ",
+						i, stats.reads, stats.max_length, stats.samples, static_cast<double>(stats.samples) / stats.reads);
+				stats = {};
+			}
+		}
+	}
+	if (!queueStats.empty())
+		cemuLog_log(LogType::Force, "KPAD sample queue, last 30 s: {}", queueStats);
+	if (historyCount)
+	{
+		auto& data = padscore::g_padscore.controller_data[channel];
+		const bool attached = controller->is_mpls_attached();
+		for (uint32 i = 0; i < historyCount; ++i)
+		{
+			auto& mp = history[i].mpls;
+			if (data.mpls_mode == 0)
+				mp = {};
+			else if (attached)
+			{
+				// offset and transform as they stand after the previous read, i.e. before the sample
+				// built below corrects them again
+				MplsProcessing::Vec angle{mp.angle.x, mp.angle.y, mp.angle.z};
+				MplsProcessing::Matrix dir{{{mp.dir.X.x, mp.dir.X.y, mp.dir.X.z},
+					{mp.dir.Y.x, mp.dir.Y.y, mp.dir.Y.z}, {mp.dir.Z.x, mp.dir.Z.y, mp.dir.Z.z}}};
+				data.mpls_processing.Preview(angle, dir);
+				mp.angle = {angle[0], angle[1], angle[2]};
+				mp.dir.X = {dir[0][0], dir[0][1], dir[0][2]};
+				mp.dir.Y = {dir[1][0], dir[1][1], dir[1][2]};
+				mp.dir.Z = {dir[2][0], dir[2][1], dir[2][2]};
+			}
+		}
+	}
+
 	memset(samplingBufs, 0x00, sizeof(KPADStatus_t));
 	samplingBufs->wpadErr = WPAD_ERR_NONE;
 	samplingBufs->data_format = controller->get_data_format();
@@ -782,7 +893,16 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 			base[0][0],base[0][1],base[0][2],base[1][0],base[1][1],base[1][2],base[2][0],base[2][1],base[2][2]);
 	}
 
-	return 1;
+	for (uint32 i = 0; i < historyCount; ++i)
+	{
+		auto& sample = samplingBufs[1 + i];
+		sample = history[i];
+		sample.wpadErr = WPAD_ERR_NONE;
+		sample.data_format = samplingBufs->data_format;
+		sample.devType = samplingBufs->devType;
+	}
+
+	return 1 + historyCount;
 }
 
 void padscoreExport_KPADReadEx(PPCInterpreter_t* hCPU)
@@ -1222,6 +1342,15 @@ namespace padscore
 					PPCCoreCallback(callback, i, type);
 				cemuLog_log(LogType::InputAPI, "WPAD channel {} extension={}", i, (uint32)type);
 			}
+			// KPAD sample history (see KpadHistory), under the same conditions in which a read fills in a sample
+			if (g_kpadIsInited && NativeRemote(i) && !WindowSystem::InputConfigWindowHasFocus())
+			{
+				KPADStatus_t sample;
+				memset(&sample, 0x00, sizeof(sample));
+				controller->KPADRead(sample, channel.btn_repeat, true);
+				std::scoped_lock lock(s_kpadHistoryMutex);
+				s_kpadHistory[i].Push(coreinit::OSGetTime(), sample);
+			}
 			if (channel.sampling_callback)
 				PPCCoreCallback(channel.sampling_callback, i);
 		}
@@ -1233,6 +1362,10 @@ namespace padscore
 		// Guest pointers must not survive the module/title that owns them.
 		// Ordinary HOME suspension never unloads this module.
 		for (auto& channel : g_padscore.controller_data) channel = {};
+		{
+			std::scoped_lock lock(s_kpadHistoryMutex);
+			for (auto& history : s_kpadHistory) history.Clear();
+		}
 		g_padscore.kpad_initialized = false;
 		g_padscore.max_controllers = kWPADMaxControllers;
 		g_kpad_ringbuffer = nullptr;

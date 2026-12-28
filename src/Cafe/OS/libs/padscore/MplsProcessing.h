@@ -44,6 +44,17 @@ struct MplsProcessing
                 for (unsigned k = 0; k < 3; ++k)
                     dir[c][r] += transform[k][r] * last_dir[c][k];
     }
+    // Apply() for a sample older than the latest one: same offset and transform, state left alone.
+    void Preview(Vec& angle, Matrix& dir) const
+    {
+        const Matrix source = dir;
+        for (unsigned i = 0; i < 3; ++i) angle[i] += angle_offset[i];
+        dir = {};
+        for (unsigned c = 0; c < 3; ++c)
+            for (unsigned r = 0; r < 3; ++r)
+                for (unsigned k = 0; k < 3; ++k)
+                    dir[c][r] += transform[k][r] * source[c][k];
+    }
     void Correct(Matrix& dir, const Vec& acceleration, float dt,
         bool dpd_valid, const std::array<float, 2>& position, const std::array<float, 2>& horizon)
     {

@@ -121,7 +121,10 @@ public:
 
 	void WPADRead(WPADStatus_t* status);
 
-	void KPADRead(KPADStatus_t& status, const BtnRepeat& repeat);
+	// history: fill in a sample for the KPAD sample history instead of the one a read returns. Buttons,
+	// sticks, motion and pointer are read as usual, but nothing that carries over from one read to the
+	// next is touched (button edges, button repeat, HOME detection, data format)
+	void KPADRead(KPADStatus_t& status, const BtnRepeat& repeat, bool history = false);
 	virtual bool is_mpls_attached() { return false; }
 	bool is_guest_connected() const;
 	bool is_mpls_ready() const;
